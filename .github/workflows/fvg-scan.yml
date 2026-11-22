@@ -1,9 +1,9 @@
-name: ICT FVG Scan
+name: ICT Liquidity Scan
 
-# 每根 1h K 线收盘后触发（UTC 整点收盘 → cron :05 触发，留数据落定缓冲）
+# 每根 30m K 线收盘后触发（UTC :00/:30 收盘 → cron :05/:35 触发，留数据落定缓冲）
 on:
   schedule:
-    - cron: "5 * * * *"
+    - cron: "5,35 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -14,7 +14,7 @@ on:
 
 # 串行排队：防 cache 并发读写竞争（cancel-in-progress=false 保住每轮数据）
 concurrency:
-  group: fvg-scan
+  group: liq-scan
   cancel-in-progress: false
 
 jobs:
@@ -38,16 +38,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: state.json
-          key: fvg-state-${{ github.run_id }}-${{ github.run_attempt }}
+          key: liq-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fvg-state-
+            liq-state-
 
       - name: Run scan
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SYMBOLS: ${{ vars.SYMBOLS }}
-          MIN_VOLUME_USDC: ${{ vars.MIN_VOLUME_USDC || '0' }}
+          MIN_VOLUME_USDC: ${{ vars.MIN_VOLUME_USDC || '10000000' }}
           TOP_N: ${{ vars.TOP_N || '0' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python -m ict_scanner scan
@@ -59,4 +59,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: state.json
-          key: fvg-state-${{ github.run_id }}-${{ github.run_attempt }}
+          key: liq-state-${{ github.run_id }}-${{ github.run_attempt }}

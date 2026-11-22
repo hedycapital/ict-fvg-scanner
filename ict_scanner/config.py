@@ -4,14 +4,18 @@
   SYMBOLS              可选白名单，逗号分隔（如 xyz:TSLA,xyz:GOLD，可省略 dex 前缀）；
                        设置后跳过全宇宙拉取
   MIN_VOLUME_USDC      流动性硬门槛：24h 名义成交额下限（USDC），低于者剔除；
-                       仅对全宇宙模式生效，白名单不受限（默认 0 = 不过滤）
+                       仅对全宇宙模式生效，白名单不受限（默认 10,000,000，
+                       keyshotvv 选标的纪律：低量小众品种波动失控不交易）
   TOP_N                白名单为空时按 24h 成交额取 Top N；0 = 不过滤（默认 0）
-  TIMEFRAME            K 线周期，固定 1h（与 models.INTERVAL_MS 同源修改）
+  TIMEFRAME            K 线周期，固定 30m（与 models.INTERVAL_MS 同源修改）
+  EQ_TOLERANCE         EQH/EQL 近似容差（占价比），默认 0.001 = 0.1%
+  MAX_POOL_AGE         流动性池最大存活 K 线数，默认 96（30m × 96 = 2 天）
+  MA_CLUSTER_TOLERANCE 均线簇聚拢容差（占价比），默认 0.003 = 0.3%
   TELEGRAM_BOT_TOKEN   Telegram Bot Token
   TELEGRAM_CHAT_ID     Telegram Chat ID
   DRY_RUN              1/true 时不推送、不落盘，仅打印
   STATE_PATH           state.json 路径，默认 ./state.json
-  KLINE_LIMIT_COLD     冷启动拉取 K 线根数，默认 1500（1h 约 62.5 天）
+  KLINE_LIMIT_COLD     冷启动拉取 K 线根数，默认 1500（30m 约 31 天）
   HL_API_URL           Hyperliquid API 地址（默认官方域名，一般无需反代——
                        Hyperliquid 不按地区封锁）
   HIP3_DEX             HIP-3 dex 名，默认 xyz（Trade[XYZ]：美股代币/商品/外汇）
@@ -81,9 +85,9 @@ class AppConfig:
     """全局配置（一次构建，处处只读）。"""
 
     symbols: list[str] = field(default_factory=list)  # 为空 = 使用门槛 + Top N / 全宇宙
-    min_volume_usdc: float = 0        # 24h 成交额硬门槛（USDC）；0 = 不过滤（全市场）
+    min_volume_usdc: float = 10_000_000  # 24h 成交额硬门槛（USDC）；0 = 不过滤
     top_n: int = 0                    # 成交额降序取前 N；0 = 不过滤
-    timeframe: str = "1h"
+    timeframe: str = "30m"
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     dry_run: bool = False
@@ -92,9 +96,14 @@ class AppConfig:
     hl_api_url: str = "https://api.hyperliquid.xyz"
     hip3_dex: str = "xyz"             # Trade[XYZ]：美股代币/商品/外汇
 
-    # 检测器参数（与 Pine 脚本 input 一致）
+    # FVG 检测器参数（与 Pine 脚本 input 一致）
     max_boxes: int = 3          # 盒子数组容量，超出先进先出挤出
     displacement_ratio: float = 0.6  # 位移过滤：body > range * 0.6（严格大于）
+
+    # 流动性扫荡检测器参数（keyshotvv 策略）
+    eq_tolerance: float = 0.001         # EQH/EQL 近似容差：|Δp|/p ≤ 0.1%
+    max_pool_age: int = 96              # 池最大存活 K 线数（30m × 96 = 2 天）
+    ma_cluster_tolerance: float = 0.003  # 均线簇聚拢容差：|MA20−MA60|/MA60 ≤ 0.3%
 
 
 def load_config(env_file_dir: Path | None = None) -> AppConfig:
@@ -111,9 +120,9 @@ def load_config(env_file_dir: Path | None = None) -> AppConfig:
 
     return AppConfig(
         symbols=symbols,
-        min_volume_usdc=_get_float(env, "MIN_VOLUME_USDC", 0),
+        min_volume_usdc=_get_float(env, "MIN_VOLUME_USDC", 10_000_000),
         top_n=_get_int(env, "TOP_N", 0),
-        timeframe=env.get("TIMEFRAME", "1h").strip() or "1h",
+        timeframe=env.get("TIMEFRAME", "30m").strip() or "30m",
         telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=env.get("TELEGRAM_CHAT_ID", "").strip(),
         dry_run=_get_bool(env, "DRY_RUN"),
@@ -121,4 +130,7 @@ def load_config(env_file_dir: Path | None = None) -> AppConfig:
         kline_limit_cold=_get_int(env, "KLINE_LIMIT_COLD", 1500),
         hl_api_url=env.get("HL_API_URL", "").strip() or "https://api.hyperliquid.xyz",
         hip3_dex=env.get("HIP3_DEX", "").strip().lower() or "xyz",
+        eq_tolerance=_get_float(env, "EQ_TOLERANCE", 0.001),
+        max_pool_age=_get_int(env, "MAX_POOL_AGE", 96),
+        ma_cluster_tolerance=_get_float(env, "MA_CLUSTER_TOLERANCE", 0.003),
     )

@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-INTERVAL_MS = 3_600_000  # 1h 周期（毫秒）；与 TIMEFRAME 默认值同步修改，全局唯一常量
+INTERVAL_MS = 1_800_000  # 30m 周期（毫秒）；与 TIMEFRAME 默认值同步修改，全局唯一常量
 
 
 class Direction(str, Enum):
@@ -21,22 +21,29 @@ class Direction(str, Enum):
 
 
 class EventType(str, Enum):
-    """缺口生命周期事件。
+    """检测事件类型。
 
+    FVG 缺口生命周期：
     FORMATION  新缺口形成并被推入盒子数组 → 仅 state 后台记录，不推送
     MITIGATION 价格触及已有缺口（视为回补）→ 推送
     EVICTED    数组超容量被挤出（max_boxes=3 先进先出）→ 不推送
+
+    流动性池（EQH/EQL）扫荡：
+    SWEEP      价格刺穿流动性池后收盘收回 + 信号蜡烛确认 → 推送
+               （无信号蜡烛的扫荡静默消化：池删除但无事件，见 liquidity_detector）
     """
 
     FORMATION = "FORMATION"
     MITIGATION = "MITIGATION"
     EVICTED = "EVICTED"
+    SWEEP = "SWEEP"
 
 
 # 推送白名单：只有命中的事件类型会触发 Telegram 推送。
 # FORMATION 降级为后台记录（state 盒子持久化），避免盘整期新缺口泛滥推送；
-# 只有"二次回踩"这一价格实际反应的瞬间才值得打扰用户。
-PUSHABLE_EVENT_TYPES = frozenset({EventType.MITIGATION})
+# MITIGATION = 缺口二次回踩的实际反应；SWEEP = 流动性被猎取+信号蜡烛确认的
+# 反转前兆（keyshotvv 策略核心事件）。两者都是"价格实际反应的瞬间"。
+PUSHABLE_EVENT_TYPES = frozenset({EventType.MITIGATION, EventType.SWEEP})
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,11 +110,17 @@ class Box:
 
 @dataclass(frozen=True, slots=True)
 class FvgEvent:
-    """一次缺口事件，关联事件发生所在 K 线（用于窗口过滤）。"""
+    """一次检测事件，关联事件发生所在 K 线（用于窗口过滤）。
+
+    ma_cluster：事件 K 线处 MA20/MA60 是否聚拢（均线簇）。
+    仅 SWEEP 事件填充（keyshotvv 策略：均线簇 + 大级别流动性扫荡 ≈ 趋势反转），
+    FVG 事件恒为 False。
+    """
 
     event_type: EventType
     box: Box
     candle_open_time: int  # 事件发生的 K 线 open_time ms
+    ma_cluster: bool = False
 
 
 @dataclass(slots=True)
@@ -115,4 +128,5 @@ class DetectionResult:
     """对一段 K 线窗口执行完整检测后的结果。"""
 
     events: list[FvgEvent] = field(default_factory=list)   # 按时间序（含 EVICTED）
-    boxes: list[Box] = field(default_factory=list)         # 活跃盒子快照：老→新（Pine 数组原始顺序，push 尾部 / pop(0) 挤出）
+    boxes: list[Box] = field(default_factory=list)         # 活跃 FVG 盒子快照：老→新（Pine 数组原始顺序，push 尾部 / pop(0) 挤出）
+    pools: list[Box] = field(default_factory=list)         # 活跃流动性池快照（bottom==top=池价；仅 liquidity_detector 填充）

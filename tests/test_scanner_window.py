@@ -24,7 +24,7 @@ SYMBOL = "TESTUSDT"
 def _config() -> AppConfig:
     return AppConfig(
         symbols=[SYMBOL],
-        timeframe="1h",
+        timeframe="30m",
         kline_limit_cold=1500,
         max_boxes=3,
         displacement_ratio=0.6,
@@ -33,7 +33,8 @@ def _config() -> AppConfig:
 
 class TestScannerWindow(unittest.TestCase):
     # ------------------------------------------------------------------
-    # T11 热启动推进：第二轮窗口 3 根（1 新 + 2 参考），无重复 FORMATION
+    # T11 热启动推进：第二轮窗口拉数取扫荡检测下限（max(96,60)+5=101 根），
+    # 无重复 FORMATION；state 三元组（时间/盒子/池）完整推进
     # ------------------------------------------------------------------
     def test_t11_hot_start_window_advance_no_duplicates(self):
         seq = bull_fvg_sequence()  # k0..k3
@@ -45,15 +46,16 @@ class TestScannerWindow(unittest.TestCase):
         self.assertIsNotNone(out1)
         self.assertEqual(out1.events, [], "冷启动不得推送历史事件（防轰炸）")
         self.assertEqual(len(out1.boxes), 1, "state 必须初始化为活跃盒子")
+        self.assertEqual(out1.pools, [], "冷启动池快照为空")
 
-        # 模拟 run_scan 落盘：冷启动结果写入 state
-        state.set(SYMBOL, out1.last_open, out1.boxes)
+        # 模拟 run_scan 落盘：冷启动结果写入 state（三元组）
+        state.set(SYMBOL, out1.last_open, out1.boxes, out1.pools)
 
         # 第二轮：k4 新收盘（不触及盒子：low=104.2 > top=104）
         k4 = make_candle(4, o=104.6, h=105, l=104.2, c=104.8)
         c2 = MockClient([
             [candle_to_raw(c) for c in seq[3:] + [k4]],     # probe 2 根: k3,k4
-            [candle_to_raw(c) for c in seq[2:] + [k4]],     # 窗口 3 根: k2,k3,k4
+            [candle_to_raw(c) for c in seq[2:] + [k4]],     # 窗口：下限 101 根（mock 返回 3 根）
         ])
         out2 = _process_symbol(SYMBOL, _config(), c2, state)
 
@@ -61,8 +63,8 @@ class TestScannerWindow(unittest.TestCase):
         self.assertEqual(out2.events, [], "窗口重算不得重复推送上一窗口的 FORMATION")
         self.assertEqual(len(out2.boxes), 1, "悬空盒子必须延续到 state")
         self.assertEqual(out2.last_open, k4.open_time, "state 时间戳必须推进")
-        # 拉取根数：probe=2，窗口=3
-        self.assertEqual([call["limit"] for call in c2.calls], [2, 3])
+        # 拉取根数：probe=2，窗口=扫荡检测下限 max(max_pool_age=96, MA慢线60)+5=101
+        self.assertEqual([call["limit"] for call in c2.calls], [2, 101])
 
     # ------------------------------------------------------------------
     # T12 悬空缺口触及：state 中的窗口外盒子被新 K 线回补 → MITIGATION

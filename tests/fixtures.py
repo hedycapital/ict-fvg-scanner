@@ -1,6 +1,6 @@
-"""测试夹具：K 线 / 盒子构造辅助。
+"""测试夹具：K 线 / 盒子 / 流动性池构造辅助。
 
-时间戳从 1_000_000_000_000 起，每根 +1 小时（3_600_000 ms），与生产周期一致。
+时间戳从 1_000_000_000_000 起，每根 +30 分钟（1_800_000 ms），与生产周期一致。
 价格用简单十进制值，人工可验证。
 """
 
@@ -9,7 +9,7 @@ from __future__ import annotations
 from ict_scanner.models import Box, Candle, Direction
 
 BASE_TIME = 1_000_000_000_000
-STEP_MS = 3_600_000  # 1 小时
+STEP_MS = 1_800_000  # 30 分钟（与生产 INTERVAL_MS 一致）
 
 
 def make_candle(index: int, o: float, h: float, l: float, c: float) -> Candle:
@@ -33,11 +33,21 @@ def make_box(
     top: float,
     formed_at_index: int = 0,
 ) -> Box:
-    """构造注入用盒子（formed_at_open_time 按 index 换算）。"""
+    """构造注入用 FVG 盒子（formed_at_open_time 按 index 换算）。"""
     return Box(
         direction=direction,
         bottom=bottom,
         top=top,
+        formed_at_open_time=BASE_TIME + formed_at_index * STEP_MS,
+    )
+
+
+def make_pool(direction: Direction, price: float, formed_at_index: int = 0) -> Box:
+    """构造注入用流动性池（bottom == top = 池价，EQH/EQL 单价位语义）。"""
+    return Box(
+        direction=direction,
+        bottom=price,
+        top=price,
         formed_at_open_time=BASE_TIME + formed_at_index * STEP_MS,
     )
 
@@ -64,6 +74,40 @@ def bull_fvg_sequence() -> list[Candle]:
         make_candle(1, o=100.5, h=104, l=100, c=103.5),
         make_candle(2, o=104, h=105, l=104, c=104.5),
         make_candle(3, o=104.5, h=104.8, l=104.2, c=104.6),
+    ]
+
+
+def eqh_sweep_sequence() -> list[Candle]:
+    """EQH 池形成 + 信号蜡烛扫荡全链路场景 k0..k6：
+
+    k1/k4 等高点（103 / 103.05，差 0.048% ≤ 容差 0.1%）→ k5 确认成 BEAR 池 @103.05；
+    k6 上冲 103.5 收回 100（长上影 3.5/4.3 ≥ 0.4，收盘位于底部 1/3）→ SWEEP BEAR。
+    """
+    return [
+        make_candle(0, o=100, h=101, l=99, c=100),
+        make_candle(1, o=100, h=103, l=100, c=102.5),
+        make_candle(2, o=102.5, h=102.6, l=100.5, c=101),
+        make_candle(3, o=101, h=102.9, l=100.8, c=102),
+        make_candle(4, o=102, h=103.05, l=101.0, c=101.2),
+        make_candle(5, o=101.2, h=101.8, l=99, c=99.5),
+        make_candle(6, o=99.5, h=103.5, l=99.2, c=100),
+    ]
+
+
+def eql_sweep_sequence() -> list[Candle]:
+    """EQL 池形成 + 信号蜡烛扫荡全链路场景 k0..k6（eqh_sweep_sequence 镜像）：
+
+    k1/k4 等低点（97 / 96.95）→ k5 确认成 BULL 池 @96.95；
+    k6 下刺 96.5 收回 99（长下影 2.5/2.9 ≥ 0.4，收盘位于顶部 1/3）→ SWEEP BULL。
+    """
+    return [
+        make_candle(0, o=100, h=101, l=99, c=100.5),
+        make_candle(1, o=100.5, h=100.6, l=97, c=97.5),
+        make_candle(2, o=97.5, h=99.5, l=97.4, c=99),
+        make_candle(3, o=99, h=99.2, l=97.1, c=98.5),
+        make_candle(4, o=98.5, h=98.9, l=96.95, c=98.8),
+        make_candle(5, o=98.8, h=100, l=98, c=99.2),
+        make_candle(6, o=99.2, h=99.4, l=96.5, c=99),
     ]
 
 

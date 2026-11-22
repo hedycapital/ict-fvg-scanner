@@ -20,11 +20,20 @@ from dataclasses import dataclass
 from .config import AppConfig, load_config
 from .fvg_detector import detect_fvg_events
 from .hyperliquid_client import HyperliquidClient, HyperliquidError
+from .liquidity_detector import detect_liquidity_events
 from .models import INTERVAL_MS, PUSHABLE_EVENT_TYPES, Box, Candle, FvgEvent
 from .state import ScanState, load_state, save_state
 from .symbols import resolve_symbols
 
 MAX_WORKERS = 4        # 并发拉取线程（HL candleSnapshot 权重较高，礼貌值防 429）
+
+# 扫荡检测最短分析根数 = max(池有效期, MA 慢线) + 5 根余量：
+# 保证有效 pending swing 必落在重算窗口内（配对不漏），且均线簇可判定。
+_MIN_MA_SLOW = 60  # 与 liquidity_detector 默认 ma_slow 同步
+
+
+def _min_analysis_window(config: AppConfig) -> int:
+    return max(config.max_pool_age, _MIN_MA_SLOW) + 5
 
 
 @dataclass(slots=True)
@@ -34,7 +43,8 @@ class SymbolOutcome:
     symbol: str
     events: list[FvgEvent]
     last_open: int      # 本轮最后处理的已收盘 K 线 open_time
-    boxes: list[Box]    # 检测结束时活跃盒子（老→新）
+    boxes: list[Box]    # 检测结束时活跃 FVG 盒子（老→新）
+    pools: list[Box]    # 检测结束时活跃流动性池（bottom==top=池价）
 
 
 def _closed_candles(raw: list[dict], now_ms: int) -> list[Candle]:
@@ -62,31 +72,42 @@ def _process_symbol(
         if len(closed) < 3:
             return None
         current_open = closed[-1].open_time
-        result = detect_fvg_events(
+        fvg = detect_fvg_events(
             closed, None, config.max_boxes, config.displacement_ratio
         )
+        liq = detect_liquidity_events(
+            closed, None, config.eq_tolerance, config.max_pool_age,
+            ma_cluster_tolerance=config.ma_cluster_tolerance,
+        )
         # 只推最新一根 K 线上的事件（防历史轰炸）
-        pushable = [e for e in result.events if e.candle_open_time >= current_open]
-        return SymbolOutcome(symbol, pushable, current_open, result.boxes)
+        pushable = [e for e in (*fvg.events, *liq.events) if e.candle_open_time >= current_open]
+        pushable.sort(key=lambda e: e.candle_open_time)
+        return SymbolOutcome(symbol, pushable, current_open, fvg.boxes, liq.pools)
 
     # ── 热启动 ────────────────────────────────────────────────────────
-    prev_last_open, prev_boxes = prev
+    prev_last_open, prev_boxes, prev_pools = prev
     probe = _closed_candles(client.get_klines(symbol, config.timeframe, 2), now_ms)
     if not probe or probe[-1].open_time <= prev_last_open:
         return None  # 无新已收盘 K 线
 
     current_open = probe[-1].open_time
     n_window = (current_open - prev_last_open) // INTERVAL_MS
-    need = min(n_window + 2, config.kline_limit_cold)  # +2 根参考（c1/c2）
+    # +2 根参考（c1/c2）；下限保证扫荡检测的池配对与均线簇窗口完整
+    need = min(max(n_window + 2, _min_analysis_window(config)), config.kline_limit_cold)
     closed = _closed_candles(client.get_klines(symbol, config.timeframe, need), now_ms)
     if len(closed) < 3:
         return None
 
-    result = detect_fvg_events(
+    fvg = detect_fvg_events(
         closed, prev_boxes, config.max_boxes, config.displacement_ratio
     )
-    pushable = [e for e in result.events if e.candle_open_time > prev_last_open]
-    return SymbolOutcome(symbol, pushable, current_open, result.boxes)
+    liq = detect_liquidity_events(
+        closed, prev_pools, config.eq_tolerance, config.max_pool_age,
+        ma_cluster_tolerance=config.ma_cluster_tolerance,
+    )
+    pushable = [e for e in (*fvg.events, *liq.events) if e.candle_open_time > prev_last_open]
+    pushable.sort(key=lambda e: e.candle_open_time)
+    return SymbolOutcome(symbol, pushable, current_open, fvg.boxes, liq.pools)
 
 
 def _fmt_ts(ms: int) -> str:
@@ -97,12 +118,13 @@ def _print_outcomes(outcomes: list[SymbolOutcome]) -> None:
     """DRY_RUN 输出：窗口诊断 + 事件明细（非白名单事件标注不推送）。"""
     for o in outcomes:
         print(f"\n[{o.symbol}] 事件 {len(o.events)} 条，最后处理 K 线 {_fmt_ts(o.last_open)} UTC，"
-              f"活跃盒子 {len(o.boxes)} 个")
+              f"活跃盒子 {len(o.boxes)} 个 / 活跃池 {len(o.pools)} 个")
         for ev in o.events:
             b = ev.box
             note = "" if ev.event_type in PUSHABLE_EVENT_TYPES else "（不推送）"
+            ma = " ⚡均线簇" if ev.ma_cluster else ""
             print(f"  {ev.event_type.value:<10} {b.direction.value} "
-                  f"[{b.bottom:g}, {b.top:g}] @ {_fmt_ts(ev.candle_open_time)} UTC{note}")
+                  f"[{b.bottom:g}, {b.top:g}]{ma} @ {_fmt_ts(ev.candle_open_time)} UTC{note}")
 
 
 def run_scan() -> int:
@@ -150,7 +172,7 @@ def run_scan() -> int:
 
     if not config.dry_run:
         for o in outcomes:
-            state.set(o.symbol, o.last_open, o.boxes)
+            state.set(o.symbol, o.last_open, o.boxes, o.pools)
         save_state(config.state_path, state)
         print(f"[scan] state 已落盘: {config.state_path}")
     else:

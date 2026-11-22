@@ -21,9 +21,12 @@ TELEGRAM_LIMIT = 4000      # 官方上限 4096，留余量
 MAX_ATTEMPTS = 3
 _RETRY_BACKOFF = (2.0, 4.0, 8.0)
 
-# 事件类型 → (图标, 动作词)：回补 = 价格实际触及缺口（形成仅后台记录不推送）
+# 事件类型 → (图标, 动作词)：
+#   回补 = 价格实际触及缺口（形成仅后台记录不推送）
+#   扫荡 = 流动性被猎取 + 信号蜡烛确认（keyshotvv 策略核心反转前兆）
 _EVENT_TAG = {
     EventType.MITIGATION: ("🎯", "回补"),
+    EventType.SWEEP: ("🔥", "扫荡"),
 }
 _DIR_TAG = {Direction.BULL: "🟢BULL", Direction.BEAR: "🔴BEAR"}
 
@@ -64,16 +67,24 @@ def _fmt_price(v: float) -> str:
     return f"{v:g}"
 
 
+def _fmt_range(bottom: float, top: float) -> str:
+    """价格区间等宽高亮：池（bottom==top）显示单价位，缺口显示区间。"""
+    if bottom == top:
+        return _fmt_price(bottom)
+    return f"{_fmt_price(bottom)}–{_fmt_price(top)}"
+
+
 def build_blocks(outcomes: list[SymbolOutcome]) -> list[str]:
     """构建消息块（每块 ≤ 4000 字符）：标的为最小分组单元，块内按事件追加。
 
     版式契约：
       标题行（轮次时间 + 标的数 + 事件数，续块重复）
       ── 每标的：链接标题行（含事件数）+ 树状缩进事件行
-      事件行四要素：动作(回补) · 方向(BULL/BEAR) · 价格区间 · 时间
+      事件行要素：动作(回补/扫荡) · 方向(BULL/BEAR=预期交易方向) ·
+                  价格（区间或池价单值）· ⚡均线簇标注 · 时间
       无可推送事件 → 返回空列表（不发消息）
     """
-    # 推送白名单过滤：仅 MITIGATION 触达推送（FORMATION 后台记录、EVICTED 内部事件）
+    # 推送白名单过滤：MITIGATION / SWEEP 触达推送（FORMATION/EVICTED/无信号扫荡为内部事件）
     groups = [
         (o, [e for e in o.events if e.event_type in PUSHABLE_EVENT_TYPES])
         for o in outcomes
@@ -84,7 +95,7 @@ def build_blocks(outcomes: list[SymbolOutcome]) -> list[str]:
     n_events = sum(len(evs) for _, evs in groups)
     now = dt.datetime.now(dt.timezone.utc)
     header = (
-        "📡 <b>ICT FVG 缺口雷达</b>\n"
+        "📡 <b>ICT 流动性雷达</b>\n"
         f"{now.strftime('%Y-%m-%d %H:%M UTC')} · {len(groups)} 标的 · {n_events} 事件"
     )
     today = now.strftime("%m-%d")
@@ -92,7 +103,7 @@ def build_blocks(outcomes: list[SymbolOutcome]) -> list[str]:
     blocks: list[str] = []
     current = header
     for outcome, pushable in groups:
-        # 标的名 → HL 交易页（直达交易）；📊TV 后缀 → TradingView 1h 图表（看图分析）
+        # 标的名 → HL 交易页（直达交易）；📊TV 后缀 → TradingView 图表（看图分析）
         display = html.escape(outcome.symbol.partition(":")[2] or outcome.symbol)
         hl = hyperliquid_url(outcome.symbol)
         tv = tv_chart_url(outcome.symbol)
@@ -102,9 +113,10 @@ def build_blocks(outcomes: list[SymbolOutcome]) -> list[str]:
             icon, action = _EVENT_TAG[ev.event_type]
             branch = "└" if i == n - 1 else "├"
             b = ev.box
+            ma = " ⚡均线簇" if ev.ma_cluster else ""
             lines.append(
                 f"{branch} {icon} <b>{action}</b> {_DIR_TAG[b.direction]} "
-                f"<code>{_fmt_price(b.bottom)}–{_fmt_price(b.top)}</code>"
+                f"<code>{_fmt_range(b.bottom, b.top)}</code>{ma}"
                 f" · {_fmt_ts(ev.candle_open_time, today)}"
             )
         chunk = "\n".join(lines) + "\n"

@@ -1,4 +1,4 @@
-"""notifier 单测（T15~T19）：推送白名单过滤 / 4000 字符分片 / TV 图表链接 / 版式要素。"""
+"""notifier 单测（T15~T20, T30）：推送白名单过滤 / 4000 字符分片 / TV 图表链接 / 版式要素。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from fixtures import BASE_TIME, STEP_MS, make_box
+from fixtures import BASE_TIME, STEP_MS, make_box, make_pool
 
 from ict_scanner.models import Direction, EventType, FvgEvent
 from ict_scanner.notifier import TELEGRAM_LIMIT, build_blocks
@@ -25,7 +25,7 @@ def _outcome(symbol: str, n_events: int, event_type=EventType.MITIGATION) -> Sym
         )
         for i in range(n_events)
     ]
-    return SymbolOutcome(symbol, events, BASE_TIME, events and [events[-1].box] or [])
+    return SymbolOutcome(symbol, events, BASE_TIME, events and [events[-1].box] or [], [])
 
 
 class TestNotifier(unittest.TestCase):
@@ -89,6 +89,29 @@ class TestNotifier(unittest.TestCase):
         )
         self.assertIn(">TSLA</a>", joined, "链接显示名应为去除 dex 前缀的资产名")
         self.assertIn("📊TV</a>", joined, "TV 后缀链接必须带 📊TV 标识")
+
+    # ------------------------------------------------------------------
+    # T30 扫荡版式：🔥动作词 + 池价单值显示 + ⚡均线簇标注 + 树状缩进
+    # ------------------------------------------------------------------
+    def test_t30_sweep_layout(self):
+        pool = make_pool(Direction.BEAR, 176.56, formed_at_index=0)
+        sweep = FvgEvent(EventType.SWEEP, pool, BASE_TIME, ma_cluster=True)
+        outcome = SymbolOutcome("xyz:GOLD", [sweep], BASE_TIME, [], [pool])
+
+        blocks = build_blocks([outcome])
+        joined = "\n".join(blocks)
+        self.assertIn("🔥 <b>扫荡</b>", joined, "扫荡动作词必须加粗且带 🔥 图标")
+        self.assertIn("🔴BEAR <code>176.56</code>", joined,
+                      "池价必须单值显示（BEAR=扫高看跌）")
+        self.assertNotIn("176.56–176.56", joined, "池（bottom==top）不得显示区间格式")
+        self.assertIn("⚡均线簇", joined, "ma_cluster=True 必须带均线簇标注")
+        self.assertIn("└ 🔥", joined, "末行事件必须用 └ 缩进")
+
+        # 无均线簇标注时不出现 ⚡
+        sweep2 = FvgEvent(EventType.SWEEP, pool, BASE_TIME, ma_cluster=False)
+        outcome2 = SymbolOutcome("xyz:GOLD", [sweep2], BASE_TIME, [], [pool])
+        joined2 = "\n".join(build_blocks([outcome2]))
+        self.assertNotIn("⚡", joined2, "ma_cluster=False 不得出现均线簇标注")
 
 
 if __name__ == "__main__":
