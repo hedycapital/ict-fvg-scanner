@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from ict_scanner.models import Box, Candle, Direction
+from ict_scanner.models import Box, Candle, Direction, EventType, FvgEvent
 
 BASE_TIME = 1_000_000_000_000
 STEP_MS = 1_800_000  # 30 分钟（与生产 INTERVAL_MS 一致）
@@ -51,6 +51,21 @@ def make_pool(direction: Direction, price: float, formed_at_index: int = 0) -> B
         top=price,
         formed_at_open_time=BASE_TIME + formed_at_index * STEP_MS,
     )
+
+
+def make_event(
+    event_type: EventType,
+    box: Box,
+    age_ms: int = 0,
+    now_ms: int = BASE_TIME,
+    ma_cluster: bool = False,
+) -> FvgEvent:
+    """构造注入用事件：open_time = now_ms − age_ms（相对注入 now，时效过滤测试可控）。
+
+    v4 推送时效规则（12h / 偏离 3%）以 now 为基准判定，
+    测试用 age_ms 精确控制事件的新鲜 / 陈旧边界。
+    """
+    return FvgEvent(event_type, box, now_ms - age_ms, ma_cluster)
 
 
 def candle_to_raw(c: Candle) -> dict:

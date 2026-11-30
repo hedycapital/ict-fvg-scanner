@@ -29,6 +29,7 @@ from .models import (
     Direction,
     EventType,
     FvgEvent,
+    zone_status,
 )
 from .state import ScanState, load_state, save_state
 from .symbols import resolve_symbols
@@ -180,8 +181,9 @@ def _print_outcomes(outcomes: list[SymbolOutcome]) -> None:
                     tag = " ✅顺日线" if o.daily_trend is b.direction else " ⚠️逆日线"
             else:
                 tag = ""
+            status = f" [{zone_status(ev, o.last_close).value}]"  # 入场时机状态（展示层语义）
             print(f"  {ev.event_type.value:<10} {b.direction.value} "
-                  f"[{b.bottom:g}, {b.top:g}]{ma}{tag} @ {_fmt_ts(ev.candle_open_time)} UTC{note}")
+                  f"[{b.bottom:g}, {b.top:g}]{ma}{tag}{status} @ {_fmt_ts(ev.candle_open_time)} UTC{note}")
 
 
 def run_scan() -> int:

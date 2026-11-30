@@ -130,3 +130,65 @@ class DetectionResult:
     events: list[FvgEvent] = field(default_factory=list)   # 按时间序（含 EVICTED）
     boxes: list[Box] = field(default_factory=list)         # 活跃 FVG 盒子快照：老→新（Pine 数组原始顺序，push 尾部 / pop(0) 挤出）
     pools: list[Box] = field(default_factory=list)         # 活跃流动性池快照（bottom==top=池价；仅 liquidity_detector 填充）
+
+
+# ── 展示层领域语义（notifier / ranking / scanner 共用，DRY，无 I/O） ─────────
+
+
+def ref_price(ev: FvgEvent) -> float:
+    """现价偏离度参考位 = 事件触发边：MITIGATION BULL 触及 bottom / BEAR 触及 top /
+    SWEEP 池价（bottom==top）。统一式 BULL→bottom / BEAR→top。
+    状态判定（zone_status）与渲染（notifier 偏离度）共用。"""
+    b = ev.box
+    return b.bottom if b.direction is Direction.BULL else b.top
+
+
+class ZoneStatus(str, Enum):
+    """事件区间相对最新收盘的状态（入场时机语义；value 即推送/诊断展示标签）。"""
+
+    IN_ZONE = "🟢 区间内"   # 区间内 / 贴池（狙击窗）
+    NEAR = "🟡 逼近"        # 距边界 ≤0.6%（可挂单等待）
+    BREAK = "⛔ 已失效"     # 完整穿破（缺口失效 / 扫荡失败）
+    AWAY = "⚪ 已远离"      # 错过最佳盈亏比
+
+
+# zone_status 阈值（模块常量，相对比例语义；YAGNI：有调参需求再暴露 env）
+_ST_IN = 0.0015    # SWEEP 贴池窗：|现价−池价|/池价 ≤ 0.15%
+_ST_BREAK = 0.003  # 穿破阈值：越过边界再超 0.3% → 失效
+_ST_NEAR = 0.006   # 逼近阈值：距最近边界 ≤ 0.6%（">1%"场景的逼近上限自然外推）
+
+
+def zone_status(ev: FvgEvent, last_close: float) -> ZoneStatus:
+    """纯函数：事件可入场状态判定（MITIGATION 区间 / SWEEP 池价两套口径）。
+
+    MITIGATION（区间 lo~hi；BULL 预期踩 lo / BEAR 预期抽 hi）：
+      IN_ZONE: lo ≤ p ≤ hi
+      BREAK:   完整穿破 + 超 0.3%（BULL p < lo×(1−0.003) / BEAR p > hi×(1+0.003)）
+      NEAR:    区间外距最近边界 ≤ 0.6%
+      AWAY:    其余
+    SWEEP（ref = 池价，box.direction = 预期交易方向）：
+      |p−ref|/ref ≤ 0.15%                    → IN_ZONE（贴池 = 狙击窗）
+      反向侧（BEAR: p>ref / BULL: p<ref）：≤0.3% → NEAR；>0.3% → BREAK（扫荡失败）
+      顺向侧：≤0.6% → NEAR；>0.6% → AWAY（错过最佳盈亏比）
+    """
+    b = ev.box
+    if ev.event_type is EventType.SWEEP:
+        ref = ref_price(ev)
+        dev = (last_close - ref) / ref
+        if abs(dev) <= _ST_IN:
+            return ZoneStatus.IN_ZONE
+        against = (last_close > ref) if b.direction is Direction.BEAR else (last_close < ref)
+        ad = abs(dev)
+        if against:
+            return ZoneStatus.NEAR if ad <= _ST_BREAK else ZoneStatus.BREAK
+        return ZoneStatus.NEAR if ad <= _ST_NEAR else ZoneStatus.AWAY
+    lo, hi, p = b.bottom, b.top, last_close
+    if lo <= p <= hi:
+        return ZoneStatus.IN_ZONE
+    if b.direction is Direction.BULL:
+        if p < lo * (1 - _ST_BREAK):
+            return ZoneStatus.BREAK
+    elif p > hi * (1 + _ST_BREAK):
+        return ZoneStatus.BREAK
+    edge_dist = (p - hi) / hi if p > hi else (lo - p) / lo
+    return ZoneStatus.NEAR if edge_dist <= _ST_NEAR else ZoneStatus.AWAY
