@@ -10,6 +10,7 @@ from ict_scanner.models import Box, Candle, Direction
 
 BASE_TIME = 1_000_000_000_000
 STEP_MS = 1_800_000  # 30 分钟（与生产 INTERVAL_MS 一致）
+DAILY_STEP_MS = 86_400_000  # 1 天（与生产日线 _DAILY_INTERVAL_MS 一致）
 
 
 def make_candle(index: int, o: float, h: float, l: float, c: float) -> Candle:
@@ -111,6 +112,30 @@ def eql_sweep_sequence() -> list[Candle]:
     ]
 
 
+def daily_ma_sequence(last20_close: float, base_close: float = 100.0) -> list[Candle]:
+    """65 根日线：前 45 根 close=base，后 20 根 close=last20，步长 1 天（BASE_TIME 起）。
+
+    直接供 _daily_alignment 消费：MA20 = last20（末 20 根全为 last20），
+    MA60 = (40*base + 20*last20)/60（末 60 根 = 40 根 base + 20 根 last20）。
+    多头:110（110 > 103.33）/ 空头:90 / 缠绕:100（全等 → 相对差 0）。
+    65 ≥ 60 根 → 不触发数据不足降级（不足 60 根场景在测试内切片构造）。
+    BASE_TIME 为 2001 年远古戳，_closed_candles 真实 now 过滤也不裁末根。
+    """
+    closes = [base_close] * 45 + [last20_close] * 20
+    return [
+        Candle(
+            open_time=BASE_TIME + i * DAILY_STEP_MS,
+            open=close,
+            high=close,
+            low=close,
+            close=close,
+            volume=1.0,
+            close_time=BASE_TIME + i * DAILY_STEP_MS + DAILY_STEP_MS - 1,
+        )
+        for i, close in enumerate(closes)
+    ]
+
+
 class MockClient:
     """鸭子类型替代 HyperliquidClient：按调用顺序返回预置 klines，记录调用参数。"""
 
@@ -118,7 +143,8 @@ class MockClient:
         self._responses = responses
         self.calls: list[dict] = []
 
-    def get_klines(self, symbol: str, interval: str, limit: int, end_time=None) -> list[list]:
+    def get_klines(self, symbol: str, interval: str, limit: int, end_time=None,
+                   interval_ms=None) -> list[list]:
         self.calls.append({"symbol": symbol, "interval": interval, "limit": limit})
         idx = len(self.calls) - 1
         if idx >= len(self._responses):

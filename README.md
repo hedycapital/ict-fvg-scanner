@@ -6,7 +6,8 @@
 - **FVG 缺口**（TradingView Pine Script「ICT 大周期缺口雷达」1:1 移植）：
   检测缺口形成（仅后台记录）与**价格回补触及**（推送）
 - **流动性扫荡**（keyshotvv「ICT+PA 流动性策略」移植）：检测 **EQH/EQL 流动性池**
-  被刺穿收回的扫荡事件（推送），附**信号蜡烛确认**与**⚡均线簇共振**标注
+  被刺穿收回的扫荡事件（推送），附**信号蜡烛确认**、**⚡均线簇共振**与
+  **✅顺日线/⚠️逆日线排列**标注
 
 经 **Windows 任务计划**每 30 分钟自动运行，Telegram 推送。
 
@@ -25,6 +26,10 @@
    或长影收于极端 1/3）→ 无信号蜡烛的扫荡静默消化，不推送
 5. **均线簇共振**：「大级别流动性扫荡发生在均线汇聚点 ≈ 趋势反转」
    → MA20/MA60 聚拢（`ma_cluster_tolerance`）处的扫荡标注 ⚡
+6. **顺大势**：「日线多头排列回调低多、空头排列反弹高空，不左右脑互博」
+   → SWEEP 推送附日线 MA20/MA60 排列标注（✅顺日线 / ⚠️逆日线 / ➖缠绕），
+   信息给人工决策、**不过滤**——标注是判断依据不是信号规则；
+   只做拿掉关键流动性后出现反转迹象的交易，目标位按结构设（趋势单需额外进场条件）
 
 ## 数据源与标的宇宙
 
@@ -100,6 +105,10 @@ bear 缺口:     c0.high < c2.low  且 c1 阴线 且 位移通过 → 盒子 [c0
 - **先推送后落盘**：推送失败 → 非零退出 → 不落盘 → 下轮窗口自动重推（宁重勿漏）
 - **冷启动降级**：state 丢失时全量重算但只推最新一根的事件（防历史轰炸）
 - **HL 无 close_time**：已收盘判定用 `开盘时间 + 30m <= now` 推导（不猜周期）
+- **日线顺大势标注**：仅 pushable 含 SWEEP 的标的惰性拉 `1d`×80 根（每轮通常
+  0~5 个请求），以最近一根**已收盘**日线算 MA20/MA60 排列 vs 扫荡预期方向 →
+  ✅顺日线 / ⚠️逆日线；相对差 ≤ `MA_CLUSTER_TOLERANCE` 或不足 60 根已收盘日线
+  → ➖缠绕（诚实降级）；标注仅 SWEEP 行，MITIGATION 行不标（缺口侧别无交易方向语义）
 - **限速自愈**：单标的 429 失败不中断整轮，该标的 state 不推进 → 下轮自动补
 
 ## 目录结构
@@ -116,8 +125,8 @@ ict_scanner/
   notifier.py          # Telegram HTML 推送（TV 链接 + 4000 字符分片 × 3 次重试）
   scanner.py           # 编排层（双检测器合并 + 窗口下限）
   cli.py / cli_verify.py / __main__.py
-tests/                 # 30 个单测（FVG T1~T18 / 窗口 T11~T14 / 推送 T15~T20, T30 /
-                       # 流动性 T21~T29）
+tests/                 # 38 个单测（FVG T1~T18 / 窗口 T11~T14, T43~T45 / 推送 T15~T20, T30,
+                       # T40~T42, T46~T47 / 流动性 T21~T29）
 register_task.ps1 / run_scan.bat / run_scan_hidden.vbs   # Windows 任务计划链
 ```
 
@@ -161,11 +170,26 @@ Unregister-ScheduledTask ICT-FVG-Scan -Confirm:$false   # 卸载
 组成：`register_task.ps1`（注册）→ `run_scan_hidden.vbs`（无窗口包装）→
 `run_scan.bat`（UTF-8 注意：bat 必须 ASCII-only）→ `python -m ict_scanner scan`。
 
-### 备选：GitHub Actions
+### 手动兜底：GitHub Actions（本地停机时）
 
 Hyperliquid 不按地区封锁——Actions 海外 runner **可直连**。
-`.github/workflows/fvg-scan.yml` 已配好 cron（`5,35 * * * *`）+ state cache
-（restore/save 分离），推到 GitHub 配置 Secrets 即可作为云端备份路径。
+`.github/workflows/fvg-scan.yml` 保留 state cache（restore/save 分离）+
+显式时区，**已移除 schedule 定时触发**——调度本地为主（任务计划秒级延迟 vs
+CI 排队 3~20 分钟），本 workflow 仅在本地停机时于 Actions 页手动
+**Run workflow** 触发（可勾 `dry_run`）。
+
+使用纪律：
+
+1. **切换当天一次性游标推平**：CI 游标冻结在最后一次定时运行，切换当天需
+   手动 dispatch 一次 `dry_run=false` 真跑——补推冻结期间的全部事件
+   （带 ⏳ 陈旧标注，宁重勿漏，接受一次性重放）；此后兜底窗口严格等于
+   本地停机期间
+2. **cache 7 天有效期**：GitHub Actions cache 7 天未访问会被清除，长期
+   不用兜底会退化为冷启动（只推最新一根 K 线的事件，停机中段事件漏推）——
+   兜底失效非静默，首轮只推极少事件即可察觉
+3. **误跑重推**以 ⏳ 标注辨识（宁重勿漏）
+4. **本地恢复**：先跑两轮确认 `state.json` / `logs\scan.log` 推进健康，
+   再停用 CI 兜底
 
 ## TV 一致性验证流程（里程碑闸门）
 
@@ -197,6 +221,7 @@ UTC 30m 刻度对齐，**理论零差异**；本流程为人工最终确认。
 | 注入池深拷贝 | `dataclasses.replace` 逐个复制 | 池价更新会写 Box，维持"不修改入参"纯函数契约 |
 | 成交量门槛默认启用 | MIN_VOLUME_USDC=10000000 | keyshotvv：低量小众品种波动失控不交易 |
 | 排除加密货币 | 只扫 HIP-3 xyz dex | 用户需求：美股代币/商品/外汇 |
+| 日线排列标注 | 仅 SWEEP 行标注、不过滤 | 标注是判断依据不是信号规则；逆大势过滤留给人工（与偏离度哲学一致） |
 | TV 链接 | `HIP3<DEX>:<SYM>USDC.P` | TV symbol-search 实测收录规则 |
 
 ## 迁移与升级记录
@@ -210,6 +235,13 @@ UTC 30m 刻度对齐，**理论零差异**；本流程为人工最终确认。
   3. `MIN_VOLUME_USDC` 默认启用（0 → 10000000，选标的成交量纪律）
   4. state 版本 2 → 3（时间刻度失配 + 新增 pools 持久化，强制冷启动重建）
   5. 热启动窗口下限 `max(MAX_POOL_AGE, 60) + 5`，保证 pending 配对与均线簇窗口
+- **v3.1（2026-11-30）**：调度本地为主 / CI 手动兜底（workflow 删
+  schedule，仅保留 workflow_dispatch）+ 推送附现价偏离度
+  （📌现价 = 最新收盘 vs 事件触发边，`+x.x%` 正负号恒显）
+- **v3.2（2026-11-30，本次）**：SWEEP 推送附日线排列标注（✅顺日线/⚠️逆日线/➖缠绕）
+  ——顺大势纪律落地为决策辅助信息（标注不过滤）；惰性拉 `1d`×80（仅含 SWEEP
+  标的，零 SWEEP 轮次零额外请求）；缠绕容差复用 `MA_CLUSTER_TOLERANCE`；
+  不足 60 根已收盘日线降级缠绕
 
 ## 扩展点（本期不实现）
 

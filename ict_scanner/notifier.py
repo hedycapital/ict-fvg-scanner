@@ -10,11 +10,12 @@ import datetime as dt
 import html
 import time
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import requests
 
 from .config import AppConfig
-from .models import PUSHABLE_EVENT_TYPES, Direction, EventType
+from .models import INTERVAL_MS, PUSHABLE_EVENT_TYPES, Direction, EventType, FvgEvent
 from .scanner import SymbolOutcome
 
 TELEGRAM_LIMIT = 4000      # 官方上限 4096，留余量
@@ -28,7 +29,15 @@ _EVENT_TAG = {
     EventType.MITIGATION: ("🎯", "回补"),
     EventType.SWEEP: ("🔥", "扫荡"),
 }
-_DIR_TAG = {Direction.BULL: "🟢BULL", Direction.BEAR: "🔴BEAR"}
+# (事件类型, 缺口方向) → 展示标签：语义按事件类型分派，消除"BULL=做多"歧义——
+#   MITIGATION 的 direction = 缺口侧别：BULL 缺口在价格下方 → 回补 = 价格回踩下方多头需求区
+#   SWEEP 的 direction = 预期交易方向：扫 EQL（BULL）看涨 / 扫 EQH（BEAR）看跌
+_DIR_TAG = {
+    (EventType.MITIGATION, Direction.BULL): "🟢多头区",
+    (EventType.MITIGATION, Direction.BEAR): "🔴空头区",
+    (EventType.SWEEP, Direction.BULL): "🟢做多",
+    (EventType.SWEEP, Direction.BEAR): "🔴做空",
+}
 
 
 def hyperliquid_url(coin: str) -> str:
@@ -54,12 +63,23 @@ def tv_chart_url(coin: str) -> str:
     return f"https://www.tradingview.com/chart/?symbol={quote(tv_chart_symbol(coin), safe='')}"
 
 
-def _fmt_ts(ms: int, today: str = "") -> str:
-    """事件时间 HH:MM（UTC）；跨日补账窗口的事件自动带日期前缀避免歧义。"""
-    t = dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc)
+def _fmt_ts(ms: int, tz: dt.tzinfo, now: dt.datetime, today: str = "") -> str:
+    """事件时间 HH:MM（显式时区，不依赖运行环境系统时区）。
+
+    跨日补账窗口的事件自动带日期前缀避免歧义；
+    陈旧事件追加 ⏳ 延迟标注：确认时刻 = 开盘 + INTERVAL_MS（收盘确认），
+    距 now 超 40 分钟（一个周期 + 10 分钟缓冲）即视为补推，一眼可辨新鲜度。
+    """
+    t = dt.datetime.fromtimestamp(ms / 1000, tz)
     s = t.strftime("%H:%M")
     if today and t.strftime("%m-%d") != today:
         s = t.strftime("%m-%d ") + s
+    delay_min = (now - t).total_seconds() / 60 - INTERVAL_MS / 60_000
+    if delay_min > 40:
+        if delay_min < 60:
+            s += f" ⏳+{int(delay_min)}m"
+        else:
+            s += f" ⏳+{int(delay_min // 60)}h"
     return s
 
 
@@ -74,16 +94,39 @@ def _fmt_range(bottom: float, top: float) -> str:
     return f"{_fmt_price(bottom)}–{_fmt_price(top)}"
 
 
-def build_blocks(outcomes: list[SymbolOutcome]) -> list[str]:
+def _ref_price(ev: FvgEvent) -> float:
+    """现价偏离度参考位 = 事件触发边：MITIGATION BULL 触及 bottom / BEAR 触及 top /
+    SWEEP 池价（bottom==top）。统一式 BULL→bottom / BEAR→top；展示层职责，不改 Box 模型。"""
+    b = ev.box
+    return b.bottom if b.direction is Direction.BULL else b.top
+
+
+def _trend_tag(trend: Direction | None, ev: FvgEvent) -> str:
+    """顺大势标注：日线排列 vs SWEEP 预期交易方向（box.direction）。None=缠绕/数据不足。"""
+    if trend is None:
+        return " ➖缠绕"
+    return " ✅顺日线" if trend is ev.box.direction else " ⚠️逆日线"
+
+
+def build_blocks(outcomes: list[SymbolOutcome], tz: dt.tzinfo | None = None) -> list[str]:
     """构建消息块（每块 ≤ 4000 字符）：标的为最小分组单元，块内按事件追加。
+
+    tz：推送显示时区；None → Asia/Shanghai。CI runner 系统时区恒为 UTC，
+    显式时区消除与用户本地时间的恒定 8 小时偏差。
 
     版式契约：
       标题行（轮次时间 + 标的数 + 事件数，续块重复）
       ── 每标的：链接标题行（含事件数）+ 树状缩进事件行
-      事件行要素：动作(回补/扫荡) · 方向(BULL/BEAR=预期交易方向) ·
-                  价格（区间或池价单值）· ⚡均线簇标注 · 时间
+      事件行要素：动作(回补/扫荡) · 方向语义标签(多头区/空头区=缺口侧别；
+                  做多/做空=扫荡预期交易方向) · 价格（区间或池价单值）·
+                  ⚡均线簇标注 · 顺大势标注(✅顺日线/⚠️逆日线/➖缠绕 =
+                  日线MA20/60排列 vs 扫荡预期方向，仅SWEEP行) ·
+                  📌现价(偏离度%) = 最新收盘 vs 事件触发边 ·
+                  时间(⏳+Xm/Xh = 补推陈旧事件)
       无可推送事件 → 返回空列表（不发消息）
     """
+    if tz is None:
+        tz = ZoneInfo("Asia/Shanghai")
     # 推送白名单过滤：MITIGATION / SWEEP 触达推送（FORMATION/EVICTED/无信号扫荡为内部事件）
     groups = [
         (o, [e for e in o.events if e.event_type in PUSHABLE_EVENT_TYPES])
@@ -93,10 +136,11 @@ def build_blocks(outcomes: list[SymbolOutcome]) -> list[str]:
     if not groups:
         return []  # 全轮无可推送事件：不发空消息
     n_events = sum(len(evs) for _, evs in groups)
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(tz)  # aware datetime，随 tz 显式转换
+    tz_label = f"GMT{now.utcoffset().total_seconds() / 3600:+g}"
     header = (
         "📡 <b>ICT 流动性雷达</b>\n"
-        f"{now.strftime('%Y-%m-%d %H:%M UTC')} · {len(groups)} 标的 · {n_events} 事件"
+        f"{now.strftime('%Y-%m-%d %H:%M')} {tz_label} · {len(groups)} 标的 · {n_events} 事件"
     )
     today = now.strftime("%m-%d")
 
@@ -114,10 +158,15 @@ def build_blocks(outcomes: list[SymbolOutcome]) -> list[str]:
             branch = "└" if i == n - 1 else "├"
             b = ev.box
             ma = " ⚡均线簇" if ev.ma_cluster else ""
+            sweep_tag = _trend_tag(outcome.daily_trend, ev) if ev.event_type is EventType.SWEEP else ""
+            # 现价偏离度：最新收盘 vs 事件触发边，收推即可判断还能否入场
+            ref = _ref_price(ev)
+            dev = (outcome.last_close - ref) / ref * 100
             lines.append(
-                f"{branch} {icon} <b>{action}</b> {_DIR_TAG[b.direction]} "
-                f"<code>{_fmt_range(b.bottom, b.top)}</code>{ma}"
-                f" · {_fmt_ts(ev.candle_open_time, today)}"
+                f"{branch} {icon} <b>{action}</b> {_DIR_TAG[(ev.event_type, b.direction)]} "
+                f"<code>{_fmt_range(b.bottom, b.top)}</code>{ma}{sweep_tag}"
+                f" · 📌现价 <code>{_fmt_price(outcome.last_close)}</code>（{dev:+.1f}%）"
+                f" · {_fmt_ts(ev.candle_open_time, tz, now, today)}"
             )
         chunk = "\n".join(lines) + "\n"
         if len(current) + len(chunk) > TELEGRAM_LIMIT:
@@ -154,7 +203,7 @@ def _send_message(token: str, chat_id: str, text: str) -> None:
 
 def send_scan_report(config: AppConfig, outcomes: list[SymbolOutcome]) -> None:
     """推送全部事件。任一分片失败即抛异常（scanner 依赖此决定是否落盘）。"""
-    blocks = build_blocks(outcomes)
+    blocks = build_blocks(outcomes, ZoneInfo(config.timezone))
     for i, block in enumerate(blocks, 1):
         _send_message(config.telegram_bot_token, config.telegram_chat_id, block)
         print(f"[notify] 分片 {i}/{len(blocks)} 已发送")
