@@ -1,9 +1,20 @@
 name: ICT Liquidity Scan
 
-# 每根 30m K 线收盘后触发（UTC :00/:30 收盘 → cron :05/:35 触发，留数据落定缓冲）
+# ── 调度已本地接管（2026-11-30）──────────────────────────────────────────
+# 主调度：Windows 任务计划 ICT-FVG-Scan（register_task.ps1 注册，:05/:35 触发，
+# 触发延迟秒级）。本 workflow 不再定时触发，仅作本地停机时的手动兜底路径。
+#
+# 兜底使用纪律（严格按序）：
+#   1. 切换当天一次性"游标推平"：CI 游标冻结在最后一次定时运行，首次
+#      dry_run=false 真跑会补推冻结期间的全部事件（带 ⏳ 陈旧标注，宁重勿漏）；
+#      此后兜底窗口严格等于本地停机期间
+#   2. Actions 页 Run workflow 手动触发；首次可勾 dry_run=true 验证链路健康
+#   3. cache 7 天未访问会被 GitHub 清除 → 长期不用会退化为冷启动
+#      （只推最新一根 K 线的事件，停机中段事件漏推）——兜底失效非静默，
+#      首轮只推极少事件即可察觉
+#   4. 本地恢复后：先跑两轮确认 state.json/logs 推进健康，再停用 CI 兜底
+# ─────────────────────────────────────────────────────────────────────────
 on:
-  schedule:
-    - cron: "5,35 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -49,6 +60,8 @@ jobs:
           SYMBOLS: ${{ vars.SYMBOLS }}
           MIN_VOLUME_USDC: ${{ vars.MIN_VOLUME_USDC || '10000000' }}
           TOP_N: ${{ vars.TOP_N || '0' }}
+          # 推送显示时区：runner 系统时区恒为 UTC，必须显式指定（repo Vars 可覆盖）
+          TIMEZONE: ${{ vars.TIMEZONE || 'Asia/Shanghai' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python -m ict_scanner scan
 

@@ -13,6 +13,8 @@
   MA_CLUSTER_TOLERANCE 均线簇聚拢容差（占价比），默认 0.003 = 0.3%
   TELEGRAM_BOT_TOKEN   Telegram Bot Token
   TELEGRAM_CHAT_ID     Telegram Chat ID
+  TIMEZONE             推送显示时区（IANA 名，默认 Asia/Shanghai）；
+                       仅影响展示层——CI runner 系统时区恒为 UTC，必须显式指定
   DRY_RUN              1/true 时不推送、不落盘，仅打印
   STATE_PATH           state.json 路径，默认 ./state.json
   KLINE_LIMIT_COLD     冷启动拉取 K 线根数，默认 1500（30m 约 31 天）
@@ -90,6 +92,7 @@ class AppConfig:
     timeframe: str = "30m"
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    timezone: str = "Asia/Shanghai"   # 推送显示时区（IANA 名）；CI runner 为 UTC，必须显式配置
     dry_run: bool = False
     state_path: Path = Path("state.json")
     kline_limit_cold: int = 1500
@@ -125,6 +128,7 @@ def load_config(env_file_dir: Path | None = None) -> AppConfig:
         timeframe=env.get("TIMEFRAME", "30m").strip() or "30m",
         telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=env.get("TELEGRAM_CHAT_ID", "").strip(),
+        timezone=env.get("TIMEZONE", "").strip() or "Asia/Shanghai",
         dry_run=_get_bool(env, "DRY_RUN"),
         state_path=Path(env.get("STATE_PATH", "state.json").strip() or "state.json"),
         kline_limit_cold=_get_int(env, "KLINE_LIMIT_COLD", 1500),
