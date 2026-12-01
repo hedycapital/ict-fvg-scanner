@@ -161,6 +161,8 @@ class TestScannerWindow(unittest.TestCase):
         self.assertIs(out.events[0].event_type, EventType.SWEEP)
         self.assertIs(out.daily_trend, Direction.BULL,
                       "pushable 含 SWEEP 必须拉日线；MA20=110 > MA60≈103.33 → BULL")
+        self.assertEqual(out.ma20_dev_pct, 0.0,
+                         "末根收盘=MA20=110 → 偏离 0%（叛逃警示数据流贯通）")
         # 拉取序列：probe(30m) → 窗口(30m) → 日线(1d, 80 根)，惰性仅此一处
         self.assertEqual(
             [(call["interval"], call["limit"]) for call in c.calls],

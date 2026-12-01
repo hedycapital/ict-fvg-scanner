@@ -6,7 +6,7 @@ notifier 消费本模块输出渲染 Telegram 消息；检测器 / scanner 数�
 
 100 分共振评分框架（keyshotvv 选标的方法论 1:1 量化）：
   基础信号质量 ≤40
-    +20 ✅顺日线（daily_trend is box.direction，仅 SWEEP 可得；
+    +20 ✅顺日线排列（daily_trend is box.direction，仅 SWEEP 可得；
          MITIGATION 无日线语义 → 0）
     +10 ⚡均线簇（ma_cluster）
     +10 事件为 SWEEP
@@ -21,7 +21,7 @@ notifier 消费本模块输出渲染 Telegram 消息；检测器 / scanner 数�
 分级：≥80 S / ≥60 A / 其余 B。
 
 逆日线处理：不折叠不隐藏，评分自然沉底——基础 +20 缺失；高优区硬性要求
-顺日线（分数 + 顺日线双重门槛），B 级仅作板块背景行。
+顺日线排列（分数 + 排列 + 可入场三重门槛），B 级仅作板块背景行。
 代表事件制（防同标的刷分）：每标的取最高分事件为代表（参与高优区 /
 共振统计 / 板块行），其余事件计入折叠数；板块方向统计同样按代表事件计。
 """
@@ -47,31 +47,60 @@ def is_stale(ev: FvgEvent, last_close: float, now_ms: int) -> bool:
 
 
 # ── 板块映射（keyshotvv：高相关品种联动观察，同板块只选一个交易） ─────────────
+# 固定字典覆盖 metaAndAssetCtxs 活跃宇宙（2025-12 校验：125 活跃中映射 110 个）；
+# 动态上新未入典 → other 兜底行展示（诚实降级，防误归板块污染共振评分）。
+# 已下架标的（VOL/KRW/VIX/DXY/ALUMINIUM/URANIUM 等）不入典——查表无副作用但污染可读性。
 SECTOR_MAP: dict[str, str] = {
-    # 美股指数
-    "XYZ100": "idx", "SP500": "idx",
-    # 半导体与存储
-    "DRAM": "semis", "SMSN": "semis", "KIOXIA": "semis", "CXMT": "semis",
-    "SNXX": "semis", "NVDA": "semis", "AMD": "semis", "INTC": "semis",
-    "TSM": "semis", "MU": "semis",
-    # 科技巨头与 AI
+    # 股指与杠杆 ETF（宏观指数 beta）
+    "XYZ100": "idx", "SP500": "idx", "USAR": "idx",
+    "JP225": "idx", "KR200": "idx", "NIFTY": "idx", "TQQQ": "idx",
+    # 半导体与存储（芯片/存储/设备/光通信 + 主题 ETF；韩股按产业属性归此）
+    "NVDA": "semis", "AMD": "semis", "INTC": "semis", "TSM": "semis", "MU": "semis",
+    "DRAM": "semis", "SMSN": "semis", "KIOXIA": "semis", "CXMT": "semis", "SNXX": "semis",
+    "SKHX": "semis", "SKHY": "semis", "SNDK": "semis", "WDC": "semis",
+    "SOXL": "semis", "SOXS": "semis", "SMH": "semis",
+    "ARM": "semis", "AVGO": "semis", "MRVL": "semis", "QCOM": "semis",
+    "AMAT": "semis", "LRCX": "semis", "ASML": "semis", "UMC": "semis",
+    "GLW": "semis", "LITE": "semis", "AAOI": "semis", "NOK": "semis",
+    "DELL": "semis", "CBRS": "semis",
+    # 科技巨头与 AI（巨头/云软件/AI 算力与能源基建/组合 ETF）
     "AAPL": "mega", "MSFT": "mega", "META": "mega", "AMZN": "mega",
-    "TSLA": "mega", "NBIS": "mega", "CRWV": "mega", "GOOGL": "mega", "NFLX": "mega",
-    # 大宗商品
-    "GOLD": "commodity", "SILVER": "commodity", "CL": "commodity",
-    "BRENTOIL": "commodity", "NATGAS": "commodity",
-    # 韩股/加密/前沿
-    "EWY": "frontier", "KORU": "frontier", "MSTR": "frontier", "CRCL": "frontier",
-    "RKLB": "frontier", "UNITREE": "frontier", "ANT": "frontier",
+    "TSLA": "mega", "GOOGL": "mega", "NFLX": "mega",
+    "NBIS": "mega", "CRWV": "mega", "PLTR": "mega", "IREN": "mega",
+    "ORCL": "mega", "IBM": "mega", "ZM": "mega", "NET": "mega",
+    "CRWD": "mega", "PANW": "mega", "NOW": "mega", "RDDT": "mega", "BB": "mega",
+    "SOFTBANK": "mega", "BE": "mega", "GEV": "mega", "MAGS": "mega",
+    # 加密与金融科技（BTC/ETH 财库 + 交易所/支付）
+    "MSTR": "crypto", "CRCL": "crypto", "COIN": "crypto", "HOOD": "crypto",
+    "BMNR": "crypto", "STRC": "crypto", "QNT": "crypto",
+    # 亚太科技映射（A股/港股/印度；地域资金联动强于产业联动 → 独立板块）
+    "BABA": "asia", "CAMBRICON": "asia", "GIGADEV": "asia",
+    "ZHIPU": "asia", "MINIMAX": "asia", "RELIANCE": "asia",
+    # 宏观资产（贵金属/能源/工业金属 + 外汇；美元-商品联动）
+    "GOLD": "macro", "SILVER": "macro", "PLATINUM": "macro", "PALLADIUM": "macro",
+    "CL": "macro", "BRENTOIL": "macro", "NATGAS": "macro", "HO": "macro",
+    "COPPER": "macro", "URNM": "macro", "XLE": "macro", "CVX": "macro",
+    "EUR": "macro", "JPY": "macro", "GBP": "macro",
+    # 前沿与新经济（区域 ETF/Pre-IPO/航天/meme 新经济）
+    "EWY": "frontier", "KORU": "frontier", "EWZ": "frontier",
+    "EWT": "frontier", "EWJ": "frontier", "HYUNDAI": "frontier",
+    "RKLB": "frontier", "SPCX": "frontier",
+    "UNITREE": "frontier", "ANT": "frontier", "SHEIN": "frontier",
+    "JIO": "frontier", "OURA": "frontier", "GME": "frontier", "RIVN": "frontier",
+    # 医药健康（药企/健康消费/生物科技 ETF）
+    "LLY": "health", "MRNA": "health", "HIMS": "health", "TWST": "health", "XBI": "health",
 }
 
 # 展示序（other 兜底永远排最后）：key → (中文名, 图标)
 SECTOR_ORDER: list[tuple[str, str, str]] = [
-    ("idx", "美股指数", "📈"),
+    ("idx", "股指与杠杆ETF", "📈"),
     ("semis", "半导体与存储", "💾"),
     ("mega", "科技巨头与 AI", "🏢"),
-    ("commodity", "大宗商品", "🛢️"),
-    ("frontier", "韩股/加密/前沿", "🌏"),
+    ("crypto", "加密与金融科技", "🪙"),
+    ("asia", "亚太科技映射", "🌏"),
+    ("macro", "宏观资产", "🛢️"),
+    ("frontier", "前沿与新经济", "🚀"),
+    ("health", "医药健康", "⚕️"),
     ("other", "其他", "🔎"),
 ]
 

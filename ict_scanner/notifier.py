@@ -7,13 +7,13 @@
 
   块1 头部（统计口径 = 新鲜事件）：
     📡 ICT 流动性雷达 · YYYY-MM-DD HH:MM (GMT+X) · N 标的 · M 事件
-    过滤口径：近 12h · 偏离≤3% · 高优=顺日线共振≥60分 [i/N]
+    过滤口径：近 12h · 偏离≤3% · 高优=顺日线排列共振≥60分 [i/N]
   续块头部：📡 ICT 流动性雷达（续）[i/N]
 
-  🔥 【高优狙击区】（S/A 级 · 顺日线）——每标的 1 行代表事件，评分降序：
+  🔥 【高优狙击区】（S/A 级 · 顺日线排列）——每标的 1 行代表事件，评分降序：
       ▸ 名称 📊TV · 触发价（现 现价 | ±X.X%）
-        └ 色标 动作方向 | 日线标注[ ⚡均线簇] | 状态标签 · 时间 (Xm/Xh前)
-      无 S 级/A 级且顺日线的标的 → 整段省略
+        └ 色标 动作方向 | 日线排列标注[ ⚡均线簇] | 状态标签 · 时间 (Xm/Xh前)
+      无 S 级/A 级且顺日线排列且可入场（贴池/逼近）的标的 → 整段省略
 
   ────────────────────
   📦 【板块联动监控】——SECTOR_ORDER 序，仅含有新鲜事件的板块：
@@ -37,7 +37,9 @@ from zoneinfo import ZoneInfo
 import requests
 
 from .config import AppConfig
-from .models import PUSHABLE_EVENT_TYPES, Direction, EventType, FvgEvent, ref_price, zone_status
+from .models import (
+    PUSHABLE_EVENT_TYPES, Direction, EventType, FvgEvent, ZoneStatus, ref_price, zone_status,
+)
 from .ranking import (
     SECTOR_ORDER,
     SectorContext,
@@ -126,11 +128,26 @@ def _fmt_range(bottom: float, top: float) -> str:
     return f"{_fmt_price(bottom)}–{_fmt_price(top)}"
 
 
-def _trend_tag(trend: Direction | None, ev: FvgEvent) -> str:
-    """顺大势标注：日线排列 vs SWEEP 预期交易方向（box.direction）。None=缠绕/数据不足。"""
+def _trend_tag(trend: Direction | None, ev: FvgEvent, ma20_dev_pct: float | None = None) -> str:
+    """日线排列标注：排列方向 vs SWEEP 预期交易方向（box.direction）。
+
+    语义为均线排列（日线 MA20 vs MA60），非价格位置：同向 → ✅多头/空头排列，
+    反向 → ⚠️逆日线排列，None → ➖缠绕（缠绕/数据不足诚实降级）。
+    价格叛逃警示：信号方向与价格相对日线 MA20 位置矛盾（做空站上 MA20 /
+    做多跌破 MA20）→ 追加标注——排列滞后于价格（金叉/死叉在途）时提示依据存疑。
+    """
     if trend is None:
         return " ➖缠绕"
-    return " ✅顺日线" if trend is ev.box.direction else " ⚠️逆日线"
+    if trend is ev.box.direction:
+        base = " ✅多头排列" if trend is Direction.BULL else " ✅空头排列"
+    else:
+        base = " ⚠️逆日线排列"
+    if ma20_dev_pct is not None:
+        if ev.box.direction is Direction.BEAR and ma20_dev_pct > 0:
+            return base + " ⚠️价格在MA20上方"
+        if ev.box.direction is Direction.BULL and ma20_dev_pct < 0:
+            return base + " ⚠️价格在MA20下方"
+    return base
 
 
 def _display_name(symbol: str) -> str:
@@ -152,7 +169,8 @@ def _hero_pair(
     tv = tv_chart_url(outcome.symbol)
     _, action = _EVENT_TAG[ev.event_type]
     color, word = _DIR_TAG[(ev.event_type, ev.box.direction)]
-    trend = _trend_tag(outcome.daily_trend, ev) if ev.event_type is EventType.SWEEP else ""
+    trend = (_trend_tag(outcome.daily_trend, ev, outcome.ma20_dev_pct)
+             if ev.event_type is EventType.SWEEP else "")
     ma = " ⚡均线簇" if ev.ma_cluster else ""
     status = zone_status(ev, outcome.last_close).value
     head = (
@@ -182,7 +200,8 @@ def _sector_row(
     hl = hyperliquid_url(outcome.symbol)
     _, action = _EVENT_TAG[ev.event_type]
     color, word = _DIR_TAG[(ev.event_type, ev.box.direction)]
-    trend = _trend_tag(outcome.daily_trend, ev) if ev.event_type is EventType.SWEEP else ""
+    trend = (_trend_tag(outcome.daily_trend, ev, outcome.ma20_dev_pct)
+             if ev.event_type is EventType.SWEEP else "")
     ma = " ⚡" if ev.ma_cluster else ""
     status = zone_status(ev, outcome.last_close).value
     hid = f" [折叠 {hidden} 条]" if hidden > 0 else ""
@@ -291,19 +310,21 @@ def build_blocks(
         rows = [("├" if i < len(rows) - 1 else "└") + " " + r for i, r in enumerate(rows)]
         sector_units.append((key, name, icon, title, rows))
 
-    # ── 4. 高优狙击区：S/A 级 且 ✅顺日线 且新鲜，评分降序 ───────────────────
+    # ── 4. 高优狙击区：S/A 级 且 顺日线排列 且 SWEEP 且可入场，评分降序 ────────
+    # 可入场 = IN_ZONE/NEAR：AWAY（错过盈亏比）/ BREAK（扫荡失败）无狙击价值 → 拦截
     hero_filtered = [
         (score, o, ev) for score, o, ev in hero_rows
         if grade(score) in ("S", "A")
         and o.daily_trend is not None and o.daily_trend is ev.box.direction
         and ev.event_type is EventType.SWEEP
+        and zone_status(ev, o.last_close) in (ZoneStatus.IN_ZONE, ZoneStatus.NEAR)
     ]
     # ── 4. 渲染单元（分片原子粒度：段头与首行绑定防孤立，后续逐行/逐对） ──────
     # (文本, gap)：gap=True 表示与下一单元之间留空行（段落分组），False 紧凑单换行
     units: list[tuple[str, bool]] = []
     if hero_filtered:
         pairs = ["\n".join(_hero_pair(o, ev, tz, now, today)) for _, o, ev in hero_filtered]
-        units.append(("🔥 <b>【高优狙击区】</b>（S/A 级 · 顺日线）\n" + pairs[0], False))
+        units.append(("🔥 <b>【高优狙击区】</b>（S/A 级 · 顺日线排列）\n" + pairs[0], False))
         units.extend((p, i == len(pairs) - 2) for i, p in enumerate(pairs[1:]))
         units[-1] = (units[-1][0], True)
     units.append(("────────────────────\n📦 <b>【板块联动监控】</b>", True))
@@ -328,7 +349,7 @@ def build_blocks(
     first_header = (
         f"📡 <b>ICT 流动性雷达</b> · {now.strftime('%Y-%m-%d %H:%M')} ({tz_label})"
         f" · {n_syms} 标的 · {n_events} 事件\n"
-        "过滤口径：近 12h · 偏离≤3% · 高优=顺日线共振≥60分"
+        "过滤口径：近 12h · 偏离≤3% · 高优=顺日线排列共振≥60分"
     )
     cont_header = "📡 <b>ICT 流动性雷达</b>（续）"
     blocks: list[str] = []

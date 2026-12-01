@@ -64,6 +64,7 @@ class SymbolOutcome:
     pools: list[Box]    # 检测结束时活跃流动性池（bottom==top=池价）
     last_close: float   # 本轮最后已收盘 K 线收盘价（推送现价偏离度参考）
     daily_trend: Direction | None  # 日线 MA20/MA60 排列（None=缠绕/数据不足）
+    ma20_dev_pct: float | None = None  # 日线收盘 vs 日线 MA20 偏离%（价格叛逃警示源；None=未拉日线）
 
 
 def _closed_candles(raw: list[dict], now_ms: int, interval_ms: int = INTERVAL_MS) -> list[Candle]:
@@ -92,12 +93,22 @@ def _daily_alignment(daily: list[Candle], tolerance: float) -> Direction | None:
     return Direction.BULL if ma_fast > ma_slow else Direction.BEAR
 
 
-def _fetch_daily_trend(symbol: str, config: AppConfig, client: HyperliquidClient) -> Direction | None:
-    """拉日线已收盘序列 → 排列判定。仅 pushable 含 SWEEP 时调用（惰性，省请求）。"""
+def _fetch_daily_trend(
+    symbol: str, config: AppConfig, client: HyperliquidClient,
+) -> tuple[Direction | None, float | None]:
+    """拉日线已收盘序列 → (MA20/MA60 排列, 收盘 vs MA20 偏离%)。
+
+    仅 pushable 含 SWEEP 时调用（惰性，省请求）。偏离% 供展示层叛逃警示：
+    排列滞后于价格（如空头排列但价格已站上 MA20）时提示信号依据存疑。
+    """
     raw = client.get_klines(symbol, _DAILY_INTERVAL, _DAILY_KLINE_LIMIT,
                             interval_ms=_DAILY_INTERVAL_MS)
     daily = _closed_candles(raw, int(time.time() * 1000), interval_ms=_DAILY_INTERVAL_MS)
-    return _daily_alignment(daily, config.ma_cluster_tolerance)
+    if not daily:
+        return None, None
+    ma20 = sum(c.close for c in daily[-_DAILY_MA_FAST:]) / _DAILY_MA_FAST
+    ma20_dev_pct = (daily[-1].close / ma20 - 1) * 100 if ma20 > 0 else None
+    return _daily_alignment(daily, config.ma_cluster_tolerance), ma20_dev_pct
 
 
 def _process_symbol(
@@ -126,10 +137,11 @@ def _process_symbol(
         # 只推最新一根 K 线上的事件（防历史轰炸）
         pushable = [e for e in (*fvg.events, *liq.events) if e.candle_open_time >= current_open]
         pushable.sort(key=lambda e: e.candle_open_time)
-        daily_trend = (_fetch_daily_trend(symbol, config, client)
-                       if any(e.event_type is EventType.SWEEP for e in pushable) else None)
+        daily_trend, ma20_dev_pct = (_fetch_daily_trend(symbol, config, client)
+                                     if any(e.event_type is EventType.SWEEP for e in pushable)
+                                     else (None, None))
         return SymbolOutcome(symbol, pushable, current_open, fvg.boxes, liq.pools,
-                             closed[-1].close, daily_trend)
+                             closed[-1].close, daily_trend, ma20_dev_pct)
 
     # ── 热启动 ────────────────────────────────────────────────────────
     prev_last_open, prev_boxes, prev_pools = prev
@@ -154,10 +166,11 @@ def _process_symbol(
     )
     pushable = [e for e in (*fvg.events, *liq.events) if e.candle_open_time > prev_last_open]
     pushable.sort(key=lambda e: e.candle_open_time)
-    daily_trend = (_fetch_daily_trend(symbol, config, client)
-                   if any(e.event_type is EventType.SWEEP for e in pushable) else None)
+    daily_trend, ma20_dev_pct = (_fetch_daily_trend(symbol, config, client)
+                                 if any(e.event_type is EventType.SWEEP for e in pushable)
+                                 else (None, None))
     return SymbolOutcome(symbol, pushable, current_open, fvg.boxes, liq.pools,
-                         closed[-1].close, daily_trend)
+                         closed[-1].close, daily_trend, ma20_dev_pct)
 
 
 def _fmt_ts(ms: int) -> str:
@@ -166,6 +179,8 @@ def _fmt_ts(ms: int) -> str:
 
 def _print_outcomes(outcomes: list[SymbolOutcome]) -> None:
     """DRY_RUN 输出：窗口诊断 + 事件明细（非白名单事件标注不推送）。"""
+    from .notifier import _trend_tag  # 延迟导入避免循环依赖（同 run_scan 模式）；文案单一来源
+
     for o in outcomes:
         print(f"\n[{o.symbol}] 现价 {o.last_close:g}，事件 {len(o.events)} 条，"
               f"最后处理 K 线 {_fmt_ts(o.last_open)} UTC，"
@@ -174,13 +189,8 @@ def _print_outcomes(outcomes: list[SymbolOutcome]) -> None:
             b = ev.box
             note = "" if ev.event_type in PUSHABLE_EVENT_TYPES else "（不推送）"
             ma = " ⚡均线簇" if ev.ma_cluster else ""
-            if ev.event_type is EventType.SWEEP:  # 顺大势标注仅 SWEEP 行（DRY_RUN 诊断用）
-                if o.daily_trend is None:
-                    tag = " ➖缠绕"
-                else:
-                    tag = " ✅顺日线" if o.daily_trend is b.direction else " ⚠️逆日线"
-            else:
-                tag = ""
+            tag = (_trend_tag(o.daily_trend, ev, o.ma20_dev_pct)
+                   if ev.event_type is EventType.SWEEP else "")  # 排列标注仅 SWEEP 行
             status = f" [{zone_status(ev, o.last_close).value}]"  # 入场时机状态（展示层语义）
             print(f"  {ev.event_type.value:<10} {b.direction.value} "
                   f"[{b.bottom:g}, {b.top:g}]{ma}{tag}{status} @ {_fmt_ts(ev.candle_open_time)} UTC{note}")

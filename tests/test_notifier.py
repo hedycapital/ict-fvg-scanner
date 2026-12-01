@@ -47,7 +47,8 @@ def _report(outcomes, now_ms=NOW) -> str:
 
 
 def _outcome(symbol: str, n_events: int, event_type=EventType.MITIGATION,
-             last_close: float = 100.0, daily_trend=None, now_ms=NOW) -> SymbolOutcome:
+             last_close: float = 100.0, daily_trend=None, now_ms=NOW,
+             ma20_dev_pct=None) -> SymbolOutcome:
     """n_events 个新鲜事件（open_time = now_ms，box 逐个 +1 抬底）。"""
     events = [
         make_event(
@@ -59,7 +60,7 @@ def _outcome(symbol: str, n_events: int, event_type=EventType.MITIGATION,
         for i in range(n_events)
     ]
     return SymbolOutcome(symbol, events, now_ms, events and [events[-1].box] or [],
-                         [], last_close, daily_trend)
+                         [], last_close, daily_trend, ma20_dev_pct)
 
 
 class TestNotifier(unittest.TestCase):
@@ -79,7 +80,7 @@ class TestNotifier(unittest.TestCase):
         joined = _report([outcome])
         self.assertIn(" · 2 事件", joined, "头部必须带轮次事件数统计（新鲜口径）")
         self.assertIn(" · 1 标的 · 2 事件", joined, "头部必须带轮次标的数统计")
-        self.assertIn("过滤口径：近 12h · 偏离≤3% · 高优=顺日线共振≥60分",
+        self.assertIn("过滤口径：近 12h · 偏离≤3% · 高优=顺日线排列共振≥60分",
                       joined, "头部必须带过滤口径声明")
         self.assertIn("<b>回补</b>", joined, "动作词必须加粗")
         self.assertIn("🟢 <b>回补</b>多头区", joined,
@@ -136,7 +137,7 @@ class TestNotifier(unittest.TestCase):
     def test_t30_sweep_layout(self):
         pool = make_pool(Direction.BEAR, 176.56)
         sweep = make_event(EventType.SWEEP, pool, ma_cluster=True)
-        # 空头排列（BEAR）vs 扫 EQH 看跌（BEAR）→ ✅顺日线；现价 175 顺向偏离 0.88% → 已远离
+        # 空头排列（BEAR）vs 扫 EQH 看跌（BEAR）→ ✅空头排列；现价 175 顺向偏离 0.88% → 已远离
         outcome = SymbolOutcome("xyz:GOLD", [sweep], NOW, [], [pool],
                                 last_close=175.0, daily_trend=Direction.BEAR)
 
@@ -146,7 +147,7 @@ class TestNotifier(unittest.TestCase):
         self.assertIn("<code>176.56</code>", joined, "池价必须单值显示")
         self.assertNotIn("176.56–176.56", joined, "池（bottom==top）不得显示区间格式")
         self.assertIn("⚡", joined, "ma_cluster=True 必须带均线簇标注")
-        self.assertIn("✅顺日线", joined, "空头排列 + 扫 EQH 看跌 → 顺大势标注")
+        self.assertIn("✅空头排列", joined, "空头排列 + 扫 EQH 看跌 → 同向排列标注")
         self.assertIn("└ <b><a href=", joined, "唯一标的必须用 └ 缩进")
         self.assertIn("⚪ 已远离", joined, "顺向偏离 0.88% > 0.6% → 已远离状态标签")
 
@@ -227,8 +228,8 @@ class TestNotifier(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
-    # T46 顺大势标注四态：日线排列 vs SWEEP 预期交易方向（box.direction）
-    #   多头+BULL → ✅顺 / 多头+BEAR → ⚠️逆 / None → ➖缠绕 / 空头+BEAR → ✅顺
+    # T46 日线排列标注四态：日线排列 vs SWEEP 预期交易方向（box.direction）
+    #   多头+BULL → ✅多头排列 / 多头+BEAR → ⚠️逆 / None → ➖缠绕 / 空头+BEAR → ✅空头排列
     # ------------------------------------------------------------------
     def test_t46_trend_tag_four_states(self):
         pool_bull = make_pool(Direction.BULL, 100.0)
@@ -239,13 +240,13 @@ class TestNotifier(unittest.TestCase):
             return SymbolOutcome("xyz:GOLD", [ev], NOW, [], [pool], 99.0, trend)
 
         j = _report([sweep_outcome(Direction.BULL, pool_bull)])
-        self.assertIn("✅顺日线", j, "多头排列 + 扫 EQL 看涨 → 顺大势")
+        self.assertIn("✅多头排列", j, "多头排列 + 扫 EQL 看涨 → 同向排列")
         j = _report([sweep_outcome(Direction.BULL, pool_bear)])
-        self.assertIn("⚠️逆日线", j, "多头排列 + 扫 EQH 看跌 → 逆大势（不折叠，评分沉底）")
+        self.assertIn("⚠️逆日线排列", j, "多头排列 + 扫 EQH 看跌 → 逆排列（不折叠，评分沉底）")
         j = _report([sweep_outcome(None, pool_bull)])
         self.assertIn("➖缠绕", j, "缠绕/数据不足 → 诚实标注缠绕")
         j = _report([sweep_outcome(Direction.BEAR, pool_bear)])
-        self.assertIn("✅顺日线", j, "空头排列 + 扫 EQH 看跌 → 顺大势")
+        self.assertIn("✅空头排列", j, "空头排列 + 扫 EQH 看跌 → 同向排列")
 
     # ------------------------------------------------------------------
     # T47 MITIGATION 行不带顺大势标注：理念只约束扫荡交易方向，
@@ -255,8 +256,10 @@ class TestNotifier(unittest.TestCase):
         outcome = _outcome("xyz:TSLA", 1, EventType.MITIGATION,
                            daily_trend=Direction.BULL)  # 排列已知也不标注
         joined = _report([outcome])
-        # 头部口径行含"顺日线"字样 → 断言用带 emoji 的完整事件标注
-        self.assertNotIn("✅顺日线", joined, "MITIGATION 行不得出现顺/逆日线标注")
+        # 头部口径行含"顺日线排列"字样 → 断言用带 emoji 的完整事件标注
+        self.assertNotIn("✅多头排列", joined, "MITIGATION 行不得出现排列标注")
+        self.assertNotIn("✅空头排列", joined, "MITIGATION 行不得出现排列标注")
+        self.assertNotIn("⚠️逆日线排列", joined, "MITIGATION 行不得出现逆排列标注")
         self.assertNotIn("➖缠绕", joined, "MITIGATION 行不得出现缠绕标注")
         self.assertIn("🟢 <b>回补</b>多头区", joined, "MITIGATION 保持缺口侧别语义标签")
 
@@ -392,7 +395,7 @@ class TestNotifier(unittest.TestCase):
             return SymbolOutcome(symbol, [ev], NOW, [], [pool], 100.1, Direction.BEAR)
 
         joined = _report([sweep_sym("xyz:DRAM"), sweep_sym("xyz:SMSN")])
-        self.assertIn("🔥 <b>【高优狙击区】</b>（S/A 级 · 顺日线）", joined, "S 级顺日线必须进高优区")
+        self.assertIn("🔥 <b>【高优狙击区】</b>（S/A 级 · 顺日线排列）", joined, "S 级顺日线排列必须进高优区")
         self.assertIn("▸ <b><a href=", joined, "高优区必须用 ▸ 概览行版式")
 
         # B 级顺日线（孤立 SWEEP 38 分）→ 不进高优区
@@ -417,7 +420,87 @@ class TestNotifier(unittest.TestCase):
         joined3 = _report([out_a, out_b1, out_b2])
         self.assertNotIn("高优狙击区", joined3,
                          "逆日线 S 分 + B 级顺日线 → 双重门槛全部拦截，高优区整段省略")
-        self.assertIn("⚠️逆日线", joined3, "逆日线不折叠不隐藏：板块行保留 ⚠️逆日线标注")
+        self.assertIn("⚠️逆日线排列", joined3, "逆日线不折叠不隐藏：板块行保留 ⚠️逆日线排列标注")
+
+    # ------------------------------------------------------------------
+    # T54 价格叛逃警示：信号方向与价格相对日线 MA20 位置矛盾 → 追加警示
+    #（EWY 实案回归：空头排列 MA20<MA60 但价格已站上 MA20 +7.17% → 排列滞后）
+    # ------------------------------------------------------------------
+    def test_t54_trend_tag_price_defection_warning(self):
+        pool_bear = make_pool(Direction.BEAR, 100.0)
+        ev_bear = make_event(EventType.SWEEP, pool_bear, now_ms=NOW)
+
+        # 空头排列 + 扫 EQH 看跌 + 价格站上 MA20（+7.17%）→ 同向排列 + 叛逃警示
+        out = SymbolOutcome("xyz:EWY", [ev_bear], NOW, [], [pool_bear], 99.0,
+                            Direction.BEAR, ma20_dev_pct=7.17)
+        j = _report([out])
+        self.assertIn("✅空头排列 ⚠️价格在MA20上方", j,
+                      "空头排列做空 + 价格站上日线 MA20 → 排列滞后警示")
+
+        # 镜像：多头排列 + 扫 EQL 看涨 + 价格跌破 MA20 → 叛逃警示
+        pool_bull = make_pool(Direction.BULL, 100.0)
+        ev_bull = make_event(EventType.SWEEP, pool_bull, now_ms=NOW)
+        out2 = SymbolOutcome("xyz:FOO", [ev_bull], NOW, [], [pool_bull], 101.0,
+                             Direction.BULL, ma20_dev_pct=-3.0)
+        j2 = _report([out2])
+        self.assertIn("✅多头排列 ⚠️价格在MA20下方", j2,
+                      "多头排列做多 + 价格跌破日线 MA20 → 排列滞后警示")
+
+        # 价格位置与信号方向一致 → 无警示
+        out3 = SymbolOutcome("xyz:BAR", [ev_bear], NOW, [], [pool_bear], 99.0,
+                             Direction.BEAR, ma20_dev_pct=-2.0)
+        self.assertNotIn("价格在MA20", _report([out3]), "价格在 MA20 下方做空 → 位置一致无警示")
+
+        # ma20_dev_pct=None（未拉日线/数据不足）→ 无警示（诚实降级）
+        out4 = SymbolOutcome("xyz:BAZ", [ev_bear], NOW, [], [pool_bear], 99.0, Direction.BEAR)
+        self.assertNotIn("价格在MA20", _report([out4]), "无 MA20 偏离数据 → 不臆测警示")
+
+    # ------------------------------------------------------------------
+    # T55 高优狙击区入场时机门槛：AWAY/BREAK 无狙击价值 → 不得进高优区
+    #（KORU 实案回归：A 级顺日线排列但顺向偏离 1% 已远离 → 拦截）
+    # ------------------------------------------------------------------
+    def test_t55_hero_zone_requires_entry_timing(self):
+        # 2 个 semis 顺日线排列 SWEEP，现价顺向偏离 1% → AWAY：
+        # 顺20+⚡10+SWEEP10+共振40（≥2+极差+广度）+贴价8+AWAY(-10) = 78 分 A 级
+        # → 分数/排列门槛均过，仅入场时机拦截（改动前会进高优区）
+        def sweep_away(symbol: str) -> SymbolOutcome:
+            pool = make_pool(Direction.BEAR, 100.0)
+            ev = make_event(EventType.SWEEP, pool, now_ms=NOW, ma_cluster=True)
+            return SymbolOutcome(symbol, [ev], NOW, [], [pool], 99.0, Direction.BEAR)
+
+        joined = _report([sweep_away("xyz:DRAM"), sweep_away("xyz:SMSN")])
+        self.assertNotIn("高优狙击区", joined, "AWAY（错过最佳盈亏比）→ 不得进高优狙击区")
+        self.assertIn("⚪ 已远离", joined, "板块行仍正常展示，状态标签保留")
+
+    # ------------------------------------------------------------------
+    # T56 板块字典完整性与归属：SECTOR_MAP value 均在展示序内；
+    # 关键标的归属抽查（2025-12 官方 metaAndAssetCtxs 全宇宙校验后重组）；
+    # 未入典标的 → other 兜底（动态上新诚实降级）
+    # ------------------------------------------------------------------
+    def test_t56_sector_map_integrity_and_coverage(self):
+        from ict_scanner.ranking import SECTOR_MAP, SECTOR_ORDER, sector_of
+
+        order_keys = {k for k, _, _ in SECTOR_ORDER}
+        self.assertTrue(set(SECTOR_MAP.values()) <= order_keys,
+                        "所有映射 value 必须是 SECTOR_ORDER 已定义板块（渲染序完整性）")
+
+        # 关键归属抽查：产业相关性优先，地域映射独立成板块
+        cases = {
+            "xyz:SKHX": "semis",      # SK 海力士：韩股按产业属性归半导体
+            "xyz:SOXL": "semis",      # 半导体主题 ETF 与产业共振
+            "xyz:MSTR": "crypto",     # BTC 财库 → 加密板块（自 frontier 迁出）
+            "xyz:HOOD": "crypto",     # 金融科技 → 加密
+            "xyz:EWY": "frontier",    # 区域 ETF → 前沿与新经济
+            "xyz:TQQQ": "idx",        # 杠杆指数 ETF → 股指
+            "xyz:EUR": "macro",       # 外汇与商品合并宏观板块（美元-商品联动）
+            "xyz:CAMBRICON": "asia",  # 寒武纪 → 亚太映射（地域资金联动优先）
+            "xyz:LLY": "health",      # 药企 → 医药健康
+        }
+        for sym, want in cases.items():
+            self.assertEqual(sector_of(sym), want, f"{sym} 板块归属")
+
+        # 动态上新未入典 → other 兜底（防误归板块污染共振评分）
+        self.assertEqual(sector_of("xyz:NEWCOIN"), "other")
 
     # ------------------------------------------------------------------
     # T51 折叠：同标的非代表事件计数、标的内陈旧事件计入折叠、
