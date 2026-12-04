@@ -23,7 +23,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("scan", help="生产扫描：检测事件 → Telegram 推送 → state 落盘")
+    scan_parser = sub.add_parser(
+        "scan", help="生产扫描：检测事件 → Telegram 推送 → state 落盘"
+    )
+    scan_parser.add_argument(
+        "--catchup-hours", type=float, default=None, metavar="N",
+        help="游标追赶钳制：游标落后超 N 小时则只从 N 小时前扫起"
+             "（昼夜切换衔接；正常 30 分钟轮不生效，缺省不钳制）",
+    )
     verify_parser = sub.add_parser(
         "verify", help="TV 一致性比对工具：打印 K 线 / 活跃缺口 / 历史事件"
     )
@@ -41,7 +48,7 @@ def main(argv: list[str]) -> int:
     if args.command == "scan":
         from .scanner import run_scan
 
-        return run_scan()
+        return run_scan(catchup_hours=args.catchup_hours)
     if args.command == "verify":
         from .cli_verify import run_verify
 

@@ -4,7 +4,10 @@
   - 热启动：处理 open_time > state.last_candle_open_utc 的全部已收盘 K 线
     （cron 延迟/漏跑时窗口自动变宽，下轮补齐）；
   - 冷启动：全量重算但只推最新一根 K 线上的事件（防历史轰炸），
-    state 以全量结果初始化，之后每轮自愈累积。
+    state 以全量结果初始化，之后每轮自愈累积；
+  - 钳制（--catchup-hours N）：游标落后超 N 小时则只从 N 小时前扫起，
+    跳过停机期积压（昼夜切换时对方已推送）——盒子/池保留，
+    检测上下文由窗口下限（min_analysis_window）保证完整。
 
 时序铁律：先推送后落盘——推送失败抛异常 → main 非零退出 → 不写 state →
 下轮窗口含本轮 K 线自动重推。
@@ -196,12 +199,24 @@ def _print_outcomes(outcomes: list[SymbolOutcome]) -> None:
                   f"[{b.bottom:g}, {b.top:g}]{ma}{tag}{status} @ {_fmt_ts(ev.candle_open_time)} UTC{note}")
 
 
-def run_scan() -> int:
+def run_scan(catchup_hours: float | None = None) -> int:
     from .notifier import send_scan_report
 
     config = load_config()
     client = HyperliquidClient(api_url=config.hl_api_url)
     state = load_state(config.state_path)
+
+    # 游标钳制（昼夜切换衔接）：落后超 catchup_hours 的标的只从 N 小时前扫起。
+    # cutoff 对齐到周期边界再回退一根（open_time 语义：> cutoff 才处理，多推不漏）。
+    if catchup_hours is not None and catchup_hours > 0 and state.symbol_count > 0:
+        cutoff_open = (
+            (int(time.time() * 1000) - int(catchup_hours * 3_600_000))
+            // INTERVAL_MS * INTERVAL_MS - INTERVAL_MS
+        )
+        clamped = state.clamp(cutoff_open)
+        if clamped:
+            print(f"[scan] 游标钳制: {clamped} 个标的落后超 {catchup_hours:g}h → "
+                  f"从 {_fmt_ts(cutoff_open)} UTC 起扫（跳过更早积压）")
 
     symbols = resolve_symbols(config, client)
     mode = "DRY_RUN" if config.dry_run else "LIVE"

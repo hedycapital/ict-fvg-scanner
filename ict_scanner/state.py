@@ -89,6 +89,21 @@ class ScanState:
     def symbol_count(self) -> int:
         return len(self._data)
 
+    def clamp(self, cutoff_open: int) -> int:
+        """游标钳制：落后于 cutoff_open 的标的推进游标到 cutoff_open（盒子/池保留）。
+
+        昼夜切换场景（本地↔CI 交替接管）：接手方游标落后对方一整个停机周期，
+        直接追赶会重推全部积压事件。钳制后只扫 cutoff 之后的近期 K 线，
+        检测上下文由重算窗口下限（min_analysis_window）保证完整。
+        cutoff_open 必须为周期边界对齐值（调用方保证）。返回被钳制的标的数。
+        """
+        clamped = 0
+        for entry in self._data.values():
+            if int(entry["last_candle_open_utc"]) < cutoff_open:
+                entry["last_candle_open_utc"] = cutoff_open
+                clamped += 1
+        return clamped
+
 
 def load_state(path: Path) -> ScanState:
     """加载 state；缺失/损坏/版本不符一律降级为空 state（冷启动）。"""
