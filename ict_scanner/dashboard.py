@@ -289,6 +289,7 @@ a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
 <div id="app"></div>
 <script>
 const DATA = __DATA__;
+const REFRESH_S = __REFRESH_S__;   // 自刷新秒数（Python 侧注入，勿硬编码）
 const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 const dirTag = d => d === "BULL" ? '<span class="up">🟢涨</span>' : '<span class="dn">🔴跌</span>';
 const gradeBadge = g => g ? `<span class="badge b${g}">${g}</span>` : '<span class="badge bB">后台</span>';
@@ -311,7 +312,7 @@ function render(){
     `生成 ${esc(d.generated)}（${esc(d.tz)}）· ${esc(d.mode)} · ` +
     `标的 ${d.universe.total}（HL ${d.universe.hl} / BN ${d.universe.bn}，本轮刷新 ${d.universe.fresh}）· ` +
     `事件 ${d.stats.events}（可推 ${d.stats.pushable} / S·A 级 ${d.stats.s_or_a} / 已推 ${d.stats.pushed}）· ` +
-    `下轮扫描约 ${esc(d.next_scan)} · ${_REFRESH_SECONDS}s 自动刷新`;
+    `下轮扫描约 ${esc(d.next_scan)} · ${REFRESH_S}s 自动刷新`;
 
   const sectors = ["all", ...d.sectors.order.filter(k=>d.sectors.counts[k])];
   document.getElementById("filters").innerHTML =
@@ -369,7 +370,7 @@ function render(){
   document.getElementById("app").innerHTML = html || '<div class="dim">无匹配条目</div>';
 }
 render();
-setInterval(()=>location.reload(), _REFRESH_SECONDS*1000);
+setInterval(()=>location.reload(), REFRESH_S*1000);
 </script>
 </body>
 </html>
@@ -381,5 +382,8 @@ def render_dashboard(outcomes: list[SymbolOutcome], state: ScanState, config: Ap
     """生成自包含仪表盘 HTML（覆盖写）。返回写入路径。"""
     data = _collect(outcomes, state, config, pushed_refs)
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-    path.write_text(_TEMPLATE.replace("__DATA__", payload), encoding="utf-8")
+    html = (_TEMPLATE
+            .replace("__DATA__", payload)
+            .replace("__REFRESH_S__", str(_REFRESH_SECONDS)))
+    path.write_text(html, encoding="utf-8")
     return path

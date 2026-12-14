@@ -154,6 +154,18 @@ class TestDashboard(unittest.TestCase):
             self.assertTrue(all(e["sector"] == sector_of("xyz:GOLD")
                                 for e in data["entries"]))
 
+    # T-D8 占位符零残留：Python 侧变量必须全部注入（T-D1 首版 bug：JS 引用
+    # 未注入的 _REFRESH_SECONDS → ReferenceError → 整页空白）
+    def test_t_d8_no_placeholder_left(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "dashboard.html")
+            render_dashboard([_sweep("xyz:GOLD")], ScanState(),
+                             _config(Path(tmp)), [], path)
+            html = path.read_text(encoding="utf-8")
+            for token in ("__DATA__", "__REFRESH_S__"):
+                self.assertNotIn(token, html)
+            self.assertIn("const REFRESH_S = 60;", html)
+
 
 if __name__ == "__main__":
     unittest.main()
