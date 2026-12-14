@@ -3,17 +3,22 @@
 时序契约（与 scanner 约定）：send_scan_report 失败必须抛异常，
 调用方以此决定是否落盘（先推送后落盘，宁重勿漏）。
 
-版式契约（v6：双周期，仅高优狙击区）：
+版式契约（v6.1：双周期独立雷达，仅高优狙击区）：
 
   块1 头部（统计口径 = 高优信号 = 达标代表行数）：
     📡 ICT 流动性雷达 · YYYY-MM-DD HH:MM (GMT+X) · N 高优信号
-    过滤口径：S/A 级 · 顺日线排列 · SWEEP · 可入场（区间内/逼近） · 🕐1h/4h 双周期 [i/N]
+    过滤口径：S/A 级 · 顺日线排列 · SWEEP · 可入场（区间内/逼近） · 1H & 4H 独立雷达 [i/N]
   续块头部：📡 ICT 流动性雷达（续）[i/N]
 
-  🔥 【高优狙击区】（S/A 级 · 顺日线排列）——每标的每周期 1 行代表事件
-  （同标的最多 2 行，🕐1h/🕐4h 标注区分），评分降序：
-      ▸ 名称 🕐4h 📊TV · 触发价（现 现价 | ±X.X%）
+  🔥 【高优狙击区】（S/A 级 · 顺日线排列）——每标的每周期 1 行代表事件，
+  两周期为两套独立触发（1H 出了推 1H / 4H 出了推 4H，各自成立，互不依赖）：
+      ▸ 名称 🕐4h 独立狙击 📊TV · 触发价（现 现价 | ±X.X%）
         └ 色标 动作方向 | ✅排列标注[ ⚡均线簇] | 状态标签 · 时间 (Xm/Xh前)
+        [同标的 1H/4H 双行同向 → 追加 🔗 同向高周期共振（纯加分展示，非门槛）]
+
+  同周期去重冷却：同标的同周期 推送冷却 = 周期时长 × PUSH_COOLDOWN_FACTOR
+  （1h→120min / 4h→480min）内不重复占行（防连续轮次刷屏）；冷却游标由
+  scanner 在推送成功后落盘（失败不落 → 下轮重推，宁重勿漏语义兼容）。
 
   四重门槛（S/A 级 + 顺日线排列 + SWEEP + 可入场）对每行独立判定，
   全不达标 → 返回空列表（不发消息）。事件时间：HH:MM (Xm前) / 跨日 MM-DD HH:MM (Xh前)。
@@ -33,7 +38,8 @@ import requests
 
 from .config import AppConfig
 from .models import (
-    PUSHABLE_EVENT_TYPES, Direction, EventType, FvgEvent, ZoneStatus, ref_price, zone_status,
+    PUSHABLE_EVENT_TYPES, Direction, EventType, FvgEvent, ZoneStatus,
+    interval_to_ms, ref_price, zone_status,
 )
 from .ranking import (
     SECTOR_ORDER,
@@ -47,6 +53,11 @@ from .ranking import (
 )
 from .scanner import SymbolOutcome
 from .symbols import is_binance
+
+# 同周期推送冷却倍数：冷却窗 = 周期时长 × 2（1h→120min / 4h→480min）。
+# 语义 = "同标的同周期 2 根 K 线内不重复占行"——独立周期并行监控下的防刷屏频控，
+# 不影响检测与 state 推进（仅展示层占行抑制，事件照常入检测管线）。
+PUSH_COOLDOWN_FACTOR = 2
 
 TELEGRAM_LIMIT = 4000      # 官方上限 4096，留余量
 MAX_ATTEMPTS = 3
@@ -151,10 +162,12 @@ def _dev_pct(outcome: SymbolOutcome, ev: FvgEvent) -> float:
 
 def _hero_pair(
     outcome: SymbolOutcome, ev: FvgEvent, tz: dt.tzinfo, now: dt.datetime, today: str,
+    resonant: bool = False,
 ) -> list[str]:
     """高优区标的行对：▸ 概览行 + └ 要素子行（高优区恒为顺日线排列 SWEEP）。
 
-    ▸ 行带 🕐{ev.interval} 周期标注（双周期代表行区分；空串=未打标 → 不显示）。
+    ▸ 行带 🕐{ev.interval} 独立狙击 标注（周期独立触发语义，单行转发自解释；
+    空串=未打标 → 不显示）。resonant=True → └ 行尾追加同向高周期共振标注。
     """
     name = _display_name(outcome.symbol)
     hl = market_url(outcome.symbol)
@@ -164,33 +177,39 @@ def _hero_pair(
     trend = _trend_tag(ev, outcome.ma20_dev_pct)
     ma = " ⚡均线簇" if ev.ma_cluster else ""
     status = zone_status(ev, outcome.last_close).value
-    tf_tag = f" 🕐{ev.interval}" if ev.interval else ""
+    tf_tag = f" 🕐{ev.interval} 独立狙击" if ev.interval else ""
     head = (
         f'▸ <b><a href="{hl}">{name}</a></b>{tf_tag} <a href="{tv}">📊TV</a>'
         f' · <code>{_fmt_price(ref_price(ev))}</code>'
         f'（现 <code>{_fmt_price(outcome.last_close)}</code> | {_dev_pct(outcome, ev):+.1f}%）'
     )
+    resonance = " · 🔗 同向高周期共振" if resonant else ""
     sub = (
         f"  └ {color} <b>{action}</b>{word}{trend}{ma}"
         f" | {status}"
-        f" · {_fmt_time_age(ev.candle_open_time, tz, now, today)}"
+        f" · {_fmt_time_age(ev.candle_open_time, tz, now, today)}{resonance}"
     )
     return [head, sub]
 
 
-def build_blocks(
+def build_report(
     outcomes: list[SymbolOutcome],
     tz: dt.tzinfo | None = None,
     now: dt.datetime | None = None,
-) -> list[str]:
-    """构建消息块（每块 ≤ 4000 字符）：仅高优狙击区，标的代表事件为最小展示单元。
+    cooldowns: dict[tuple[str, str], int] | None = None,
+) -> tuple[list[str], list[tuple[str, str, int]]]:
+    """构建消息块 + 推送 refs（每块 ≤ 4000 字符）：仅高优狙击区。
 
     tz：推送显示时区；None → Asia/Shanghai。CI runner 系统时区恒为 UTC，
     显式时区消除与用户本地时间的恒定 8 小时偏差。
     now：注入当前时刻（aware datetime，须与 tz 同区）；None → 真实时钟。
     测试确定性关键——不注入则远古 fixture 全部被 12h 时效规则折叠。
+    cooldowns：(symbol, interval) → 上次推送事件 open_time（state 冷却游标），
+    同标的同周期冷却窗内不重复占行（防刷屏；None = 无冷却，测试/DRY_RUN 默认）。
 
-    无达标高优标的 → 返回空列表（不发消息）。
+    返回 (blocks, pushed_refs)：pushed_refs = 实际入选行 [(symbol, interval,
+    事件 open_time)]，供 scanner 推送成功后写冷却游标（先推送后落盘铁律）。
+    全轮无达标行 → ([], [])（不发消息、不推进冷却游标）。
     """
     if tz is None:
         tz = ZoneInfo("Asia/Shanghai")
@@ -215,10 +234,10 @@ def build_blocks(
     for o, fresh in entries:
         by_sector.setdefault(sector_of(o.symbol), []).append((o, fresh))
 
-    # ── 3. 每板块：共振上下文 → 评分 → 每周期代表事件（评分降序） ─────────────
-    # 事件先按 ev.interval 分组再各组选代表：同标的 1h/4h 各留 1 行（最多 2 行），
-    # 周期内仍取最高分（防同标的刷分语义按周期收窄）；未打标事件（interval=""）
-    # 自然聚成单组，行为与 v5 单代表制等价。
+    # ── 3. 每板块：共振上下文 → 评分 → 每周期代表事件（评分降序 + 冷却频控） ──
+    # 事件先按 ev.interval 分组再各组选代表：两周期为两套独立触发，各留 1 行
+    # （最多 2 行），周期内取最高分（防同标的刷分语义按周期收窄）；
+    # 未打标事件（interval=""）自然聚成单组。
     hero_rows: list[tuple[int, SymbolOutcome, FvgEvent]] = []
     for key, _, _ in SECTOR_ORDER:
         group = by_sector.get(key)
@@ -236,11 +255,18 @@ def build_blocks(
             by_tf: dict[str, list[FvgEvent]] = {}
             for e in fresh:
                 by_tf.setdefault(e.interval, []).append(e)
-            for tf_events in by_tf.values():
+            for tf, tf_events in by_tf.items():
                 scored = [(e, score_event(e, o, ctx)) for e in tf_events]
                 rep = pick_representative(scored)
-                if rep is not None:
-                    hero_rows.append((rep[1], o, rep[0]))
+                if rep is None:
+                    continue
+                rep_ev = rep[0]
+                last_pushed = (cooldowns or {}).get((o.symbol, tf))
+                if (last_pushed is not None
+                        and rep_ev.candle_open_time - last_pushed
+                        < interval_to_ms(tf) * PUSH_COOLDOWN_FACTOR):
+                    continue  # 同标的同周期冷却窗内：不重复占行（防刷屏）
+                hero_rows.append((rep[1], o, rep_ev))
     hero_rows.sort(key=lambda r: (r[0], r[2].candle_open_time), reverse=True)
 
     # ── 4. 高优狙击区门槛（每行独立判定）：S/A 级 且 顺日线排列 且 SWEEP 且可入场 ──
@@ -253,11 +279,28 @@ def build_blocks(
         and zone_status(ev, o.last_close) in (ZoneStatus.IN_ZONE, ZoneStatus.NEAR)
     ]
     if not hero_filtered:
-        return []  # 全轮无达标狙击标的：不发空消息
+        return [], []  # 全轮无达标狙击行：不发空消息、不推进冷却游标
+
+    # 推送 refs：冷却游标落盘依据（先推送后落盘——send_scan_report 失败即抛，
+    # scanner 不写 state，refs 随之作废，下轮重推）
+    pushed_refs = [(o.symbol, ev.interval, ev.candle_open_time)
+                   for _, o, ev in hero_filtered]
+
+    # ── 4.5 同向高周期共振标注（纯加分展示，非门槛）─────────────────────────
+    # 同标的 1H/4H 双行均入选且方向一致 → 撞车撞向，顺手提示共振加分项
+    by_sym: dict[str, list[FvgEvent]] = {}
+    for _, o, ev in hero_filtered:
+        by_sym.setdefault(o.symbol, []).append(ev)
+    resonant_symbols = {
+        sym for sym, evs in by_sym.items()
+        if len(evs) == 2 and evs[0].box.direction is evs[1].box.direction
+    }
 
     # ── 5. 渲染单元（分片原子粒度：段头与首行绑定防孤立，后续逐行/逐对） ──────
     # (文本, gap)：gap=True 表示与下一单元之间留空行（段落分组），False 紧凑单换行
-    pairs = ["\n".join(_hero_pair(o, ev, tz, now, today)) for _, o, ev in hero_filtered]
+    pairs = ["\n".join(_hero_pair(o, ev, tz, now, today,
+                                  resonant=o.symbol in resonant_symbols))
+             for _, o, ev in hero_filtered]
     units: list[tuple[str, bool]] = [
         ("🔥 <b>【高优狙击区】</b>（S/A 级 · 顺日线排列）\n" + pairs[0], False)
     ]
@@ -281,7 +324,7 @@ def build_blocks(
         f"📡 <b>ICT 流动性雷达</b> · {now.strftime('%Y-%m-%d %H:%M')} ({tz_label})"
         f" · {len(hero_filtered)} 高优信号\n"
         "过滤口径：S/A 级 · 顺日线排列 · SWEEP · 可入场（区间内/逼近）"
-        " · 🕐1h/4h 双周期"
+        " · 1H & 4H 独立雷达"
     )
     cont_header = "📡 <b>ICT 流动性雷达</b>（续）"
     blocks: list[str] = []
@@ -296,7 +339,20 @@ def build_blocks(
             if k < len(chunk) - 1:
                 body += "\n\n" if gap else "\n"
         blocks.append(head + "\n\n" + body)
-    return blocks
+    return blocks, pushed_refs
+
+
+def build_blocks(
+    outcomes: list[SymbolOutcome],
+    tz: dt.tzinfo | None = None,
+    now: dt.datetime | None = None,
+    cooldowns: dict[tuple[str, str], int] | None = None,
+) -> list[str]:
+    """消息块渲染（测试/DRY_RUN 入口）：返回 blocks，丢弃 pushed_refs。
+
+    生产路径走 build_report（refs 供冷却游标落盘）。
+    """
+    return build_report(outcomes, tz, now, cooldowns)[0]
 
 
 def _send_message(token: str, chat_id: str, text: str) -> None:
@@ -322,12 +378,23 @@ def _send_message(token: str, chat_id: str, text: str) -> None:
     raise RuntimeError(f"Telegram 推送失败（已重试 {MAX_ATTEMPTS} 次）: {last_err}")
 
 
-def send_scan_report(config: AppConfig, outcomes: list[SymbolOutcome]) -> None:
-    """推送高优狙击区。任一分片失败即抛异常（scanner 依赖此决定是否落盘）。"""
-    blocks = build_blocks(outcomes, ZoneInfo(config.timezone))
+def send_scan_report(
+    config: AppConfig,
+    outcomes: list[SymbolOutcome],
+    cooldowns: dict[tuple[str, str], int] | None = None,
+) -> list[tuple[str, str, int]]:
+    """推送高优狙击区，返回实际推送行的 refs [(symbol, interval, open_time)]。
+
+    cooldowns：(symbol, interval) → 上次推送事件 open_time（state 冷却游标），
+    冷却窗内同标的同周期不重复占行。任一分片失败即抛异常
+    （scanner 依赖此决定是否落盘——失败不落盘 → refs 作废，下轮重推）。
+    """
+    blocks, pushed_refs = build_report(outcomes, ZoneInfo(config.timezone),
+                                       cooldowns=cooldowns)
     if not blocks:
         print("[notify] 无达标高优信号，跳过推送")
-        return
+        return []
     for i, block in enumerate(blocks, 1):
         _send_message(config.telegram_bot_token, config.telegram_chat_id, block)
         print(f"[notify] 分片 {i}/{len(blocks)} 已发送")
+    return pushed_refs

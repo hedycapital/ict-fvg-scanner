@@ -1,4 +1,5 @@
-"""state v4 单测 T77~T81 — 嵌套结构 roundtrip / v3 冷启动 / 按周期 clamp / 损坏容错。
+"""state v4 单测 T77~T82 — 嵌套结构 roundtrip / v3 冷启动 / 按周期 clamp /
+损坏容错 / 冷却游标（v6.1：None=保留旧值 + 旧文件无字段兼容）。
 
 不触网：临时目录落盘。
 """
@@ -141,6 +142,48 @@ class TestStateV4(unittest.TestCase):
         got_boxes, got_pools = loaded.get("xyz:GOLD", "4h")[1:]
         self.assertEqual(got_boxes, [box])
         self.assertEqual(got_pools, [pool])
+
+    # ------------------------------------------------------------------
+    # T82 冷却游标（v6.1）：set None=保留旧值 / int=覆盖；get_pushed 三态；
+    # roundtrip 保真；旧 v4 文件无该字段 → None（向后兼容，无版本升级）
+    # ------------------------------------------------------------------
+    def test_t82_last_pushed_cooldown_cursor(self):
+        state = ScanState()
+
+        # 从未推送 → None（冷却三态之一）
+        state.set("xyz:TSLA", "1h", T1, [], [])
+        self.assertIsNone(state.get_pushed("xyz:TSLA", "1h"), "未推送 → None")
+        self.assertIsNone(state.get_pushed("xyz:NOPE", "1h"), "未写入标的 → None")
+
+        # int = 覆盖；异周期独立
+        state.set("xyz:TSLA", "1h", T1, [], [], last_pushed_open=T0)
+        state.set("xyz:TSLA", "4h", T4, [], [], last_pushed_open=T4)
+        self.assertEqual(state.get_pushed("xyz:TSLA", "1h"), T0)
+        self.assertEqual(state.get_pushed("xyz:TSLA", "4h"), T4)
+
+        # None = 保留旧值（本轮未推送周期常规写回路径：游标不得被抹掉）
+        state.set("xyz:TSLA", "1h", T1 + 1, [], [])
+        self.assertEqual(state.get_pushed("xyz:TSLA", "1h"), T0,
+                         "last_pushed_open=None → 保留旧冷却游标")
+        self.assertEqual(state.get("xyz:TSLA", "1h")[0], T1 + 1,
+                         "检测游标正常推进，与冷却游标互不干扰")
+
+        # roundtrip + 旧 v4 文件（无 last_pushed_open_utc 字段）兼容
+        save_state(self.path, state)
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            raw["symbols"]["xyz:TSLA"]["intervals"]["1h"]["last_pushed_open_utc"], T0)
+        legacy_unit = {
+            "last_candle_open_utc": T1, "boxes": [], "pools": [],
+        }  # 旧单元无冷却字段
+        raw["symbols"]["bn:XAU"] = {"intervals": {"1h": legacy_unit}}
+        self.path.write_text(json.dumps(raw), encoding="utf-8")
+
+        loaded = load_state(self.path)
+        self.assertEqual(loaded.get_pushed("xyz:TSLA", "1h"), T0, "roundtrip 保真")
+        self.assertEqual(loaded.get_pushed("xyz:TSLA", "4h"), T4)
+        self.assertIsNone(loaded.get_pushed("bn:XAU", "1h"),
+                          "旧 v4 单元无冷却字段 → None（兼容，不炸）")
 
 
 if __name__ == "__main__":

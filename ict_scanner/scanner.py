@@ -326,17 +326,27 @@ def run_scan(catchup_hours: float | None = None) -> int:
     for f in failures:
         print(f"[warn] {f}")
 
+    pushed_refs: list[tuple[str, str, int]] = []  # 推送成功行 refs（冷却游标写回依据）
     if total_events > 0:
         if config.dry_run:
             _print_outcomes(outcomes)
         else:
             # 铁律：先推送。失败抛异常 → 非零退出 → 不落盘 → 下轮重推
-            send_scan_report(config, outcomes)
+            # 冷却游标入参：同标的同周期推送窗（周期×PUSH_COOLDOWN_FACTOR）内不重复占行
+            cooldowns = {
+                (s, tf): pushed
+                for s in symbols
+                for tf in config.timeframes
+                if (pushed := state.get_pushed(s, tf)) is not None
+            }
+            pushed_refs = send_scan_report(config, outcomes, cooldowns)
 
     if not config.dry_run:
+        pushed_map = {(s, tf): t for s, tf, t in pushed_refs}
         for o in outcomes:
             for tf, r in o.rounds.items():  # 每周期独立写回（rounds 为原子单元）
-                state.set(o.symbol, tf, r.last_open, r.boxes, r.pools)
+                state.set(o.symbol, tf, r.last_open, r.boxes, r.pools,
+                          last_pushed_open=pushed_map.get((o.symbol, tf)))
         save_state(config.state_path, state)
         print(f"[scan] state 已落盘: {config.state_path}")
     else:

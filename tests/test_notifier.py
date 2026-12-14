@@ -10,6 +10,15 @@ v6 契约（双周期，仅高优狙击区）：
 - 事件按 ev.interval 分组选代表：同标的每周期 1 行（最多 2 行，🕐 标注区分）；
   未打标事件（interval=""）聚成单组，与 v5 单代表制等价。
 - 板块分组仅作共振评分上下文（SectorContext），不再渲染板块区。
+
+v6.1 契约（独立雷达 + 冷却 + 共振）：
+- 行标 🕐{interval} 独立狙击、头部口径行 1H & 4H 独立雷达（独立周期并行监控，
+  "双周期"文案退役）。
+- 同标的同周期冷却窗（interval_ms × PUSH_COOLDOWN_FACTOR）内不重复占行；
+  cooldowns 注入测试，生产由 scanner 从 state 冷却游标构建。
+- 同标的 1h/4h 双行同向 → └ 行尾 🔗 同向高周期共振（纯加分展示，非门槛；
+  逆日线行被门槛拦截 → 异向双行不可能同现）。
+- build_report 返回 (blocks, pushed_refs)；build_blocks 仅测试/DRY_RUN 用。
 """
 
 from __future__ import annotations
@@ -31,6 +40,7 @@ from ict_scanner.notifier import (
     TELEGRAM_LIMIT,
     _fmt_time_age,
     build_blocks,
+    build_report,
     market_url,
     tv_chart_symbol,
 )
@@ -107,8 +117,8 @@ class TestNotifier(unittest.TestCase):
         joined = _report([_sweep_outcome("xyz:TSLA", daily_trend=Direction.BEAR)])
         self.assertIn(" · 1 高优信号", joined, "头部必须带高优信号数统计（v6 行口径）")
         self.assertIn("过滤口径：S/A 级 · 顺日线排列 · SWEEP · 可入场（区间内/逼近）"
-                      " · 🕐1h/4h 双周期",
-                      joined, "头部必须带高优门槛口径声明（含双周期标注）")
+                      " · 1H & 4H 独立雷达",
+                      joined, "头部必须带高优门槛口径声明（独立周期并行监控语义）")
         self.assertIn("🔥 <b>【高优狙击区】</b>", joined, "达标标的必须进高优狙击区段")
         self.assertIn("🔴 <b>扫荡</b>做空", joined,
                       "扫 EQH 必须显示 🔴 + 扫荡做空（预期交易方向语义）")
@@ -569,9 +579,10 @@ class TestNotifier(unittest.TestCase):
         joined = _report([o])
         self.assertEqual(joined.count("▸ "), 1, "单周期事件 → 仅 1 行代表")
         hero_line = next(ln for ln in joined.splitlines() if ln.startswith("▸ "))
-        self.assertIn("🕐4h", hero_line)
+        self.assertIn("🕐4h 独立狙击", hero_line,
+                      "行标必须为独立狙击语义（v6.1）")
         self.assertNotIn("🕐1h", hero_line,
-                         "无 1h 事件 → 代表行不得出现 1h 标注（头部口径行固定含 🕐1h/4h 除外）")
+                         "无 1h 事件 → 代表行不得出现 1h 标注")
 
     # ------------------------------------------------------------------
     # T59 BN 标的链接：bn: → Binance 合约页 + TV BINANCE:*.P；
@@ -595,7 +606,8 @@ class TestNotifier(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
-    # T60 头部文案：统计口径改"高优信号"（行数），口径行追加 🕐1h/4h 双周期
+    # T60 头部文案：统计口径改"高优信号"（行数），口径行 = 独立雷达（v6.1：
+    # 独立周期并行监控语义，弃用"双周期"避免"须两档同时达标"误读）
     # ------------------------------------------------------------------
     def test_t60_header_signal_count_and_dual_tf_label(self):
         o = _sweep_outcome("xyz:TSLA", direction=Direction.BEAR,
@@ -603,7 +615,81 @@ class TestNotifier(unittest.TestCase):
         joined = _report([o])
         self.assertIn("· 1 高优信号", joined, "头部统计 = 达标代表行数（非标的数）")
         self.assertNotIn("高优标的", joined, "v5 标的口径文案退役")
-        self.assertIn("· 🕐1h/4h 双周期", joined, "口径行必须带双周期标注")
+        self.assertIn("· 1H & 4H 独立雷达", joined, "口径行必须带独立雷达标注")
+        self.assertNotIn("双周期", joined, "'双周期'文案退役（易误读为两档同时达标门槛）")
+
+    # ------------------------------------------------------------------
+    # T61 同周期冷却抑制（v6.1）：冷却游标距本次事件 < 周期×2 → 行被抑制；
+    # 该周期无其他达标行 → 整轮空（不发消息、refs 为空）
+    # ------------------------------------------------------------------
+    def test_t61_cooldown_suppresses_row(self):
+        o = _sweep_outcome("xyz:TSLA", direction=Direction.BEAR,
+                           daily_trend=Direction.BEAR, interval="1h")
+        cooldowns = {("xyz:TSLA", "1h"): NOW}   # 事件 open_time == 上次推送 → 差 0 < 2h 窗
+        blocks, refs = build_report([o], tz=TZ, now=_at(NOW), cooldowns=cooldowns)
+        self.assertEqual(blocks, [], "冷却窗内同标的同周期不得重复占行")
+        self.assertEqual(refs, [], "被抑制行不得进 pushed_refs（游标不推进）")
+
+    # ------------------------------------------------------------------
+    # T62 冷却过期放行（v6.1）：上次推送距本次事件 ≥ 周期×2 → 正常占行
+    # ------------------------------------------------------------------
+    def test_t62_cooldown_expired_passes(self):
+        o = _sweep_outcome("xyz:TSLA", direction=Direction.BEAR,
+                           daily_trend=Direction.BEAR, interval="1h")
+        three_h_ago = NOW - 3 * 3_600_000       # 3h > 1h×2 冷却窗 → 放行
+        blocks, refs = build_report([o], tz=TZ, now=_at(NOW), cooldowns={
+            ("xyz:TSLA", "1h"): three_h_ago,
+        })
+        self.assertEqual(len(blocks), 1, "冷却已过期 → 行正常收录")
+        self.assertEqual(refs, [("xyz:TSLA", "1h", o.events[0].candle_open_time)],
+                         "pushed_refs 必须携带 (symbol, interval, open_time) 供游标落盘")
+        self.assertIn("🕐1h 独立狙击", "\n".join(blocks))
+
+    # ------------------------------------------------------------------
+    # T63 冷却按周期独立（v6.1）：1h 被抑制不影响 4h 同标的行（独立触发各自成立）
+    # ------------------------------------------------------------------
+    def test_t63_cooldown_per_interval_independent(self):
+        pool = make_pool(Direction.BEAR, 100.0)
+        ev_h1 = replace(make_event(EventType.SWEEP, pool, now_ms=NOW, ma_cluster=True),
+                        interval="1h")
+        ev_h4 = replace(make_event(EventType.SWEEP, pool, now_ms=NOW, ma_cluster=True),
+                        interval="4h")
+        o = SymbolOutcome("xyz:TSLA", [ev_h1, ev_h4], Direction.BEAR, last_close=100.05)
+        # 1h 冷却窗内（抑制），4h 无冷却（放行）→ 仅 4h 行
+        blocks, refs = build_report([o], tz=TZ, now=_at(NOW), cooldowns={
+            ("xyz:TSLA", "1h"): NOW,
+        })
+        joined = "\n".join(blocks)
+        self.assertEqual(joined.count("▸ "), 1, "1h 抑制 + 4h 放行 → 仅 4h 行")
+        self.assertIn("🕐4h 独立狙击", joined)
+        self.assertNotIn("🕐1h 独立狙击", joined, "1h 冷却窗内不得占行")
+        self.assertEqual(refs, [("xyz:TSLA", "4h", ev_h4.candle_open_time)])
+
+    # ------------------------------------------------------------------
+    # T64 同向高周期共振标注（v6.1）：同标的 1h/4h 双行同向 → └ 行尾 🔗 标注
+    # （纯加分展示，非门槛；逆日线行被四重门槛拦截 → 异向双行不可能同现）
+    # ------------------------------------------------------------------
+    def test_t64_resonance_tag_same_direction(self):
+        pool = make_pool(Direction.BEAR, 100.0)
+        ev_h1 = replace(make_event(EventType.SWEEP, pool, now_ms=NOW, ma_cluster=True),
+                        interval="1h")
+        ev_h4 = replace(make_event(EventType.SWEEP, pool, now_ms=NOW, ma_cluster=True),
+                        interval="4h")
+        o = SymbolOutcome("xyz:TSLA", [ev_h1, ev_h4], Direction.BEAR, last_close=100.05)
+        joined = _report([o])
+        self.assertEqual(joined.count("🔗 同向高周期共振"), 2,
+                         "共振标注追加在两行 └ 尾（同向双行）")
+
+        # 逆日线方向行（4h BULL vs 日线 BEAR）被门槛拦截 → 单行无共振
+        ev_h4_bull = replace(make_event(
+            EventType.SWEEP, make_pool(Direction.BULL, 100.0),
+            now_ms=NOW, ma_cluster=True), interval="4h")
+        o_mixed = SymbolOutcome("xyz:TSLA", [ev_h1, ev_h4_bull], Direction.BEAR,
+                                last_close=100.05)
+        joined_mixed = _report([o_mixed])
+        self.assertEqual(joined_mixed.count("▸ "), 1,
+                         "逆日线 4h 行被门槛拦截 → 仅 1h 行")
+        self.assertNotIn("🔗", joined_mixed, "非同向双行不得出现共振标注")
 
 
 if __name__ == "__main__":

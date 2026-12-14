@@ -22,7 +22,13 @@
                "formed_at_open_time": 1699999999000}
             ]
           },
-          "4h": { ... }
+          "4h": {
+            "last_candle_open_utc": 1700000000000,
+            "boxes": [...],
+            "pools": [...],
+            "last_pushed_open_utc": 1700000000000   # 可选：冷却游标（该周期
+                                                    # 最后一次推送事件 open_time）
+          }
         }
       }
     }
@@ -80,6 +86,17 @@ class ScanState:
         pools = [_box_from_json(p) for p in unit.get("pools", [])]
         return int(unit["last_candle_open_utc"]), boxes, pools
 
+    def get_pushed(self, symbol: str, interval: str) -> int | None:
+        """冷却游标：该 (标的, 周期) 最后一次推送事件的 open_time；从未推送 → None。"""
+        entry = self._data.get(symbol)
+        if entry is None:
+            return None
+        unit = entry.get("intervals", {}).get(interval)
+        if unit is None:
+            return None
+        pushed = unit.get("last_pushed_open_utc")
+        return int(pushed) if pushed is not None else None
+
     def set(
         self,
         symbol: str,
@@ -87,14 +104,24 @@ class ScanState:
         last_candle_open_utc: int,
         boxes: list[Box],
         pools: list[Box] | None = None,
+        last_pushed_open: int | None = None,
     ) -> None:
-        """写入单 (标的, 周期) 单元；同标的异周期互不影响。"""
+        """写入单 (标的, 周期) 单元；同标的异周期互不影响。
+
+        last_pushed_open（冷却游标）：None = 保留旧值（本轮该周期未推送，
+        scanner 常规写回路径）；int = 本轮该周期推送成功，覆盖游标。
+        """
         entry = self._data.setdefault(symbol, {"intervals": {}})
-        entry["intervals"][interval] = {
+        old_pushed = entry["intervals"].get(interval, {}).get("last_pushed_open_utc")
+        unit = {
             "last_candle_open_utc": last_candle_open_utc,
             "boxes": [_box_to_json(b) for b in boxes],
             "pools": [_box_to_json(p) for p in (pools or [])],
         }
+        pushed = old_pushed if last_pushed_open is None else last_pushed_open
+        if pushed is not None:
+            unit["last_pushed_open_utc"] = pushed
+        entry["intervals"][interval] = unit
 
     @property
     def symbol_count(self) -> int:
@@ -146,6 +173,10 @@ def load_state(path: Path) -> ScanState:
                     int(unit["last_candle_open_utc"]),
                     [_box_from_json(b) for b in unit.get("boxes", [])],
                     [_box_from_json(p) for p in unit.get("pools", [])],
+                    last_pushed_open=(
+                        int(unit["last_pushed_open_utc"])
+                        if unit.get("last_pushed_open_utc") is not None else None
+                    ),
                 )
     except (json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError):
         return ScanState()  # 损坏 → 冷启动
