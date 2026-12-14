@@ -235,45 +235,50 @@ python -m unittest discover tests -v
 
 > 大陆网络调试：在 `.env` 设置 `HTTPS_PROXY=http://127.0.0.1:7897`。
 
-## 生产部署：昼夜分工调度（当前采用 ✅）
+## 生产部署：本地 24/7 全天接管（2026-12-14 起 ✅）
 
-适用：交易监控机夜间在线 + GitHub Actions 白天接管；HL API 与 Telegram 均可经代理直连。
+> **调度沿革**：昼夜分工（CI 白班 + 本地夜班，2026-12-04~12-14）实测失败——
+> GitHub schedule 每天仅 ~1 次成功触发（其余被高负载丢弃/延迟，84 个 runs
+> 可查），"CI 白班"从未真正覆盖，白天长期扫描真空。故本地 24/7 接管，
+> CI 退役为手动诊断兜底。
 
-### 班次表
+适用：监控机全天在线（夜间由 `ICT-KeepAwake` 保活）；HL API 与 Telegram 均可经代理直连。
 
-| 班次 | 北京时间 | 执行方 | 机制 |
-|---|---|---|---|
-| 夜间班 | 20:00 | `ICT-KeepAwake` 唤醒 | 任务计划 WakeToRun 从睡眠唤醒 + `SetThreadExecutionState` 维持清醒 ~12h |
-| 夜间班 | 20:05~07:35 | `ICT-FVG-Scan` | 每 30 分钟 :05/:35（触发窗口限定 20:05→次日 08:00） |
-| 交接 | 08:00 | `ICT-Sleep` 睡眠 | 用户空闲 ≥10min 才睡（防打断晨间工作）→ 睡眠，系统转 CI |
-| 白天班 | 08:05~19:35 | GitHub Actions | cron `5,35 0-11 * * *`（UTC 0:05~11:35），state cache restore/save |
+### 任务表
+
+| 北京时间 | 任务 | 机制 |
+|---|---|---|
+| 每 30 分钟（:05/:35） | `ICT-FVG-Scan` | 单 Once 触发器 + 30min 无限重复，全天 24/7 扫描 |
+| 20:00 | `ICT-KeepAwake` | WakeToRun 唤醒 + `SetThreadExecutionState` 保活 ~12h（夜间电力兜底） |
+| ~~08:00~~ | ~~ICT-Sleep~~ | **已退役**（不再 08:00 睡眠移交 CI；`register_daynight.ps1` 重跑时自动注销残留任务） |
+
+睡眠容错：机器按 Windows 电源计划闲置睡眠会错过槽位 → `StartWhenAvailable`
+唤醒补跑 + `--catchup-hours 1` 钳制防积压轰炸（宁重勿漏）。
 
 ### 游标衔接（--catchup-hours 1）
 
-两侧 state 相互独立，交替接管时接手方游标落后一整个停机周期——直接追赶会把
-对方已推送的积压全部重放。`--catchup-hours 1` 钳制：游标落后超 1h 则只从
-1h 前扫起（对方已推部分轻量重复，宁重勿漏）。正常运行 30 分钟间隔 < 1h，
+停机重启（睡眠唤醒/断电重开）后游标落后超过 1h 时，只从 1h 前扫起，
+跳过停机期积压（睡眠期间本就无行情处理需求）。正常运行 30 分钟间隔 < 1h，
 钳制永不生效，零影响。
 
 ```powershell
 # 1. 配置 .env（复制 .env.example 填写 TELEGRAM_* 与 HTTPS_PROXY）
-# 2. 注册夜间扫描任务（20:05-08:00 窗口，每 30 分钟，WakeToRun）
+# 2. 注册全天扫描任务（24/7 每 30 分钟，WakeToRun + StartWhenAvailable）
 powershell -ExecutionPolicy Bypass -File register_task.ps1
-# 3. 注册唤醒/睡眠任务（ICT-KeepAwake 20:00 + ICT-Sleep 08:00）
+# 3. 注册保活任务 + 自动注销残留的 ICT-Sleep
 powershell -ExecutionPolicy Bypass -File register_daynight.ps1
 
 # 管理
-Get-ScheduledTask ICT-*                  # 查看三个任务状态
+Get-ScheduledTask ICT-*                  # 查看任务状态
 Enable-ScheduledTask ICT-FVG-Scan        # 启用
 Disable-ScheduledTask ICT-FVG-Scan       # 暂停（如重新比对期间）
 Start-ScheduledTask ICT-FVG-Scan         # 手动触发
-Unregister-ScheduledTask ICT-KeepAwake -Confirm:$false   # 卸载唤醒任务
-Unregister-ScheduledTask ICT-Sleep -Confirm:$false       # 卸载睡眠任务
+Unregister-ScheduledTask ICT-KeepAwake -Confirm:$false   # 卸载保活任务
 Unregister-ScheduledTask ICT-FVG-Scan -Confirm:$false    # 卸载扫描任务
 ```
 
 组成：`register_task.ps1` + `register_daynight.ps1`（注册）→
-`keepawake.ps1`（20:00 唤醒保活）/ `sleep.ps1`（08:00 空闲守卫睡眠）→
+`keepawake.ps1`（20:00 唤醒保活）→
 `run_scan_hidden.vbs`（无窗口包装）→ `run_scan.bat`（UTF-8 注意：bat 必须
 ASCII-only）→ `python -m ict_scanner scan --catchup-hours 1`。
 
@@ -287,13 +292,12 @@ ASCII-only）→ `python -m ict_scanner scan --catchup-hours 1`。
 ### 手动兜底：GitHub Actions workflow_dispatch
 
 Hyperliquid 不按地区封锁——Actions 海外 runner **可直连**。
-`.github/workflows/fvg-scan.yml` 的 schedule 仅覆盖白天班窗口；夜间本地
-故障时可在 Actions 页手动 **Run workflow**（可勾 `dry_run`）触发诊断。
-state cache（restore/save 分离）+ 显式时区保持不变；cache 7 天未访问会被
-GitHub 清除，但昼夜模式下白天班每 30 分钟访问一次，不会触发。
+`.github/workflows/fvg-scan.yml` 已无 schedule；本地故障时可在 Actions 页
+手动 **Run workflow**（可勾 `dry_run`）触发诊断。CI 侧 state cache 与本地
+相互独立；cache 7 天未访问会被 GitHub 清除（手动跑一轮即恢复）。
 
-注意：手动 dispatch 不受昼夜窗口限制（诊断路径）；夜间频繁手动真跑会与
-本地任务重复推送（两侧 state 独立），诊断请优先勾 `dry_run=true`。
+注意：手动 dispatch 真跑会与本地任务重复推送（两侧 state 独立，冷却游标
+不共享），诊断请优先勾 `dry_run=true`。
 
 ## TV 一致性验证流程（里程碑闸门）
 
@@ -375,6 +379,15 @@ UTC 30m 刻度对齐，**理论零差异**；本流程为人工最终确认。
      （非门槛；顺日线门槛保证异向双行不可能同现）
   4. notifier 契约：`build_report` 返回 `(blocks, pushed_refs)`，
      `send_scan_report` 返回 refs 供 scanner 落盘（先推送后落盘兼容）
+
+- **v6.2（2026-12-14，本次）**：本地 24/7 全天接管——CI schedule 退役
+  1. 实测 GitHub schedule 每天仅 ~1 次成功触发（其余高负载丢弃/延迟），
+     "CI 白班"从未真正运行，白天长期扫描真空
+  2. `ICT-FVG-Scan` 窗口 20:05-08:00 → **24/7**（单 Once 触发器 + 30min
+     无限重复，StartBoundary 对齐下一 :05/:35，天然无断档，救援触发器退役）
+  3. `ICT-Sleep` 退役（不再 08:00 睡眠移交）；`ICT-KeepAwake` 保留
+     （夜间电力兜底）；睡眠错过槽位由 StartWhenAvailable + catchup 钳制兜底
+  4. workflow 删 schedule，保留 workflow_dispatch 手动诊断兜底
 
 ## 扩展点（本期不实现）
 

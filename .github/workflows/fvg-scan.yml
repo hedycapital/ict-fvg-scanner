@@ -1,23 +1,13 @@
 name: ICT Liquidity Scan
 
-# ── 昼夜分工调度（2026-12-04 起）─────────────────────────────────────────
-# 白天班（08:00-20:00 北京 = UTC 00:00-12:00）：本 workflow schedule 接管。
-#   cron "5,35 0-11 * * *" = UTC :05/:35 × 0~11 点 = 北京 08:05 ~ 19:35。
-# 夜间班（20:00-次日 08:00）：Windows 任务计划（ICT-KeepAwake 20:00 唤醒 +
-#   ICT-FVG-Scan 20:05-08:00 窗口 + ICT-Sleep 08:00 睡眠，见 register_*.ps1）。
-#
-# 游标衔接（--catchup-hours 1）：两侧 state 相互独立，交替接管时接手方游标
-#   落后一整个停机周期；钳制后只重扫最近 ~1h（对方已推部分轻量重复，
-#   宁重勿漏）。正常运行 30 分钟间隔 < 1h，钳制永不生效。
-#
-# ⚠️ 本地白天停机纪律：昼夜窗口由触发器时间边界互斥，无需手动启停任务。
-#    白天手动开机不触发本地扫描（窗口外），与 CI 无冲突。
-#    workflow_dispatch 手动触发保留为任意时段的诊断/兜底路径（dry_run 可选）。
+# ── 调度（2026-12-14 起：本地 24/7 全天接管，CI 退役为手动诊断兜底）──────
+# 实测：GitHub schedule 每天仅 ~1 次成功触发（其余被高负载丢弃/延迟，84 个
+# runs 中 schedule 从未可靠覆盖白班）→ 本地任务计划 24/7 接管（每 30 分钟，
+# 见 register_task.ps1），本 workflow 不再 schedule，仅保留 workflow_dispatch
+# 作任意时段的诊断/兜底路径（dry_run 可选，不与本地冲突：state 在 CI 侧独立）。
+# 游标衔接（--catchup-hours 1）：本地停机重启后只重扫最近 ~1h。
 # ─────────────────────────────────────────────────────────────────────────
 on:
-  schedule:
-    # UTC :05/:35, hours 0-11 = Beijing 08:05-19:35 (day shift; local owns the night)
-    - cron: "5,35 0-11 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
