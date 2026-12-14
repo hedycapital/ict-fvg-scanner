@@ -14,6 +14,8 @@
   两周期为两套独立触发（1H 出了推 1H / 4H 出了推 4H，各自成立，互不依赖）：
       ▸ 名称 🕐4h 独立狙击 📊TV · 触发价（现 现价 | ±X.X%）
         └ 色标 动作方向 | ✅排列标注[ ⚡均线簇] | 状态标签 · 时间 (Xm/Xh前)
+        [📌 FVG 🟢/🔴 [bottom~top] · 缺口在现价下方/上方 X.X% / 现价位于区间内
+         ——该周期距现价最近的活跃缺口（基差环境下合约自身价格结构锚点）]
         [同标的 1H/4H 双行同向 → 追加 🔗 同向高周期共振（纯加分展示，非门槛）]
 
   同周期去重冷却：同标的同周期 推送冷却 = 周期时长 × PUSH_COOLDOWN_FACTOR
@@ -38,7 +40,7 @@ import requests
 
 from .config import AppConfig
 from .models import (
-    PUSHABLE_EVENT_TYPES, Direction, EventType, FvgEvent, ZoneStatus,
+    PUSHABLE_EVENT_TYPES, Box, Direction, EventType, FvgEvent, ZoneStatus,
     interval_to_ms, ref_price, zone_status,
 )
 from .ranking import (
@@ -160,14 +162,55 @@ def _dev_pct(outcome: SymbolOutcome, ev: FvgEvent) -> float:
     return (outcome.last_close - ref) / ref * 100
 
 
+def _box_dist(p: float, b) -> float:
+    """现价到缺口区间最近边缘的距离（占比；区间内 → 0）。
+
+    基准 = 缺口边缘（与 zone_status 口径一致）：p 在下方 → 距 top 的涨幅需求；
+    p 在上方 → 距 bottom 的跌幅需求；b.bottom ≤ 0 防除零（防御性降级）。
+    """
+    if b.bottom <= 0:
+        return float("inf")
+    if b.bottom <= p <= b.top:
+        return 0.0
+    if p > b.top:
+        return (p - b.top) / b.top
+    return (b.bottom - p) / b.bottom
+
+
+def _fvg_note(outcome: SymbolOutcome, ev: FvgEvent) -> str:
+    """📌 FVG 缺口定位行：该周期距现价最近的活跃缺口 + 现价距离。
+
+    语义：合约市场与现货/股价存在基差，单看触发价/现价无法对照外部行情——
+    缺口区间给出合约自身的价格结构锚点（现价距回补目标多远）。取
+    rounds[ev.interval].boxes（该周期自己的缺口，与独立周期语义一致）中
+    距离最小者；无周期结果/无缺口 → 空串（诚实降级不渲染）。
+    """
+    round_ = outcome.rounds.get(ev.interval)
+    if round_ is None or not round_.boxes:
+        return ""
+    p = outcome.last_close
+    best = min(round_.boxes, key=lambda b: _box_dist(p, b))
+    color = "🟢" if best.direction is Direction.BULL else "🔴"
+    span = f"[{_fmt_price(best.bottom)}~{_fmt_price(best.top)}]"
+    d = _box_dist(p, best)
+    if d <= 0:
+        pos = "现价位于区间内"
+    elif p > best.top:
+        pos = f"缺口在现价下方 {d * 100:.1f}%"
+    else:
+        pos = f"缺口在现价上方 {d * 100:.1f}%"
+    return f"\n  └ 📌 FVG {color} {span} · {pos}"
+
+
 def _hero_pair(
     outcome: SymbolOutcome, ev: FvgEvent, tz: dt.tzinfo, now: dt.datetime, today: str,
     resonant: bool = False,
 ) -> list[str]:
-    """高优区标的行对：▸ 概览行 + └ 要素子行（高优区恒为顺日线排列 SWEEP）。
+    """高优区标的行组：▸ 概览行 + └ 要素子行 [+ 📌 FVG 缺口定位行]。
 
     ▸ 行带 🕐{ev.interval} 独立狙击 标注（周期独立触发语义，单行转发自解释；
     空串=未打标 → 不显示）。resonant=True → └ 行尾追加同向高周期共振标注。
+    第三行 📌 FVG：该周期距现价最近的活跃缺口区间与距离（无缺口不渲染）。
     """
     name = _display_name(outcome.symbol)
     hl = market_url(outcome.symbol)
@@ -189,7 +232,11 @@ def _hero_pair(
         f" | {status}"
         f" · {_fmt_time_age(ev.candle_open_time, tz, now, today)}{resonance}"
     )
-    return [head, sub]
+    lines = [head, sub]
+    fvg = _fvg_note(outcome, ev)
+    if fvg:
+        lines.append(fvg)
+    return lines
 
 
 def build_report(

@@ -691,6 +691,75 @@ class TestNotifier(unittest.TestCase):
                          "逆日线 4h 行被门槛拦截 → 仅 1h 行")
         self.assertNotIn("🔗", joined_mixed, "非同向双行不得出现共振标注")
 
+    # ------------------------------------------------------------------
+    # T65 📌 FVG 缺口定位行（v6.3）：该周期活跃缺口取距现价最近者，
+    # 标注区间 + 缺口相对现价方位与距离（基差环境下的合约价格结构锚点）
+    # ------------------------------------------------------------------
+    def test_t65_fvg_range_annotation(self):
+        from ict_scanner.scanner import IntervalResult
+
+        # 4h 缺口在现价上方（BEAR 缺口典型）：[3800~3810]，现价 100 → 距下沿很远；
+        # 1h 缺口 [96~98] 距现价更近 → 1h 行应显示 1h 缺口（各自周期独立）
+        ev = replace(make_event(EventType.SWEEP, make_pool(Direction.BEAR, 100.0),
+                                now_ms=NOW, ma_cluster=True), interval="4h")
+        o = SymbolOutcome("xyz:TSLA", [ev], Direction.BEAR, last_close=100.05,
+                          rounds={"4h": IntervalResult(
+                              "4h", NOW, 100.05,
+                              [make_box(Direction.BEAR, 3800, 3810, formed_at_index=1)],
+                              [])})
+        joined = _report([o])
+        self.assertIn("📌 FVG 🔴 [3800~3810] · 缺口在现价上方", joined,
+                      "现价 100 在缺口 [3800~3810] 下方 → 方位=上方")
+
+        # 缺口在现价下方（BULL 缺口典型）：[96~98]，现价 100 → 缺口在下方 2.0%
+        ev2 = replace(ev, interval="1h")
+        o2 = SymbolOutcome("xyz:TSLA", [ev2], Direction.BEAR,
+                           last_close=100.05,
+                           rounds={"1h": IntervalResult(
+                               "1h", NOW, 100.05,
+                               [make_box(Direction.BULL, 96, 98, formed_at_index=1)], [])})
+        joined2 = _report([o2])
+        self.assertIn("📌 FVG 🟢 [96~98] · 缺口在现价下方 2.1%", joined2,
+                      "现价 100.05 距缺口上沿 98 → (100.05-98)/98 = 2.1%")
+
+    # ------------------------------------------------------------------
+    # T66 无缺口/无周期结果 → 不渲染 📌 行（诚实降级）；多缺口取距现价最近者
+    # ------------------------------------------------------------------
+    def test_t66_fvg_note_absent_or_nearest(self):
+        from ict_scanner.scanner import IntervalResult
+
+        # 无 rounds（未注入）→ 无 📌 行
+        o = _sweep_outcome("xyz:TSLA", direction=Direction.BEAR,
+                           daily_trend=Direction.BEAR)
+        self.assertNotIn("📌 FVG", _report([o]), "无周期结果 → 缺口定位行缺席")
+
+        # 多缺口：取距离最小者（现价 100：[101~102] 距 1.0% 近于 [96~98] 距 2.0%）
+        ev = replace(make_event(EventType.SWEEP, make_pool(Direction.BEAR, 100.0),
+                                now_ms=NOW, ma_cluster=True), interval="1h")
+        o2 = SymbolOutcome("xyz:TSLA", [ev], Direction.BEAR, last_close=100.05,
+                           rounds={"1h": IntervalResult(
+                               "1h", NOW, 100.05,
+                               [make_box(Direction.BULL, 96, 98, formed_at_index=0),
+                                make_box(Direction.BULL, 101, 102, formed_at_index=1)],
+                               [])})
+        joined = _report([o2])
+        self.assertIn("[101~102]", joined, "必须取距现价最近的缺口")
+        self.assertNotIn("[96~98]", joined, "更远的缺口不渲染（行宽约束）")
+
+    # ------------------------------------------------------------------
+    # T67 现价位于缺口区间内 → 区间内语义（距离 0）
+    # ------------------------------------------------------------------
+    def test_t67_fvg_price_inside(self):
+        from ict_scanner.scanner import IntervalResult
+
+        ev = replace(make_event(EventType.SWEEP, make_pool(Direction.BEAR, 100.0),
+                                now_ms=NOW, ma_cluster=True), interval="1h")
+        o = SymbolOutcome("xyz:TSLA", [ev], Direction.BEAR, last_close=99.5,
+                          rounds={"1h": IntervalResult(
+                              "1h", NOW, 99.5,
+                              [make_box(Direction.BEAR, 99, 100, formed_at_index=1)], [])})
+        self.assertIn("📌 FVG 🔴 [99~100] · 现价位于区间内", _report([o]))
+
 
 if __name__ == "__main__":
     unittest.main()
