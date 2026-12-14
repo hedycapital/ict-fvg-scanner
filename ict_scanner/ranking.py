@@ -53,16 +53,18 @@ def is_stale(ev: FvgEvent, last_close: float, now_ms: int) -> bool:
 SECTOR_MAP: dict[str, str] = {
     # 股指与杠杆 ETF（宏观指数 beta）
     "XYZ100": "idx", "SP500": "idx", "USAR": "idx",
-    "JP225": "idx", "KR200": "idx", "NIFTY": "idx", "TQQQ": "idx",
+    "JP225": "idx", "KR200": "idx", "NIFTY": "idx", "TQQQ": "idx", "SQQQ": "idx",
     # 半导体与存储（芯片/存储/设备/光通信 + 主题 ETF；韩股按产业属性归此）
     "NVDA": "semis", "AMD": "semis", "INTC": "semis", "TSM": "semis", "MU": "semis",
     "DRAM": "semis", "SMSN": "semis", "KIOXIA": "semis", "CXMT": "semis", "SNXX": "semis",
-    "SKHX": "semis", "SKHY": "semis", "SNDK": "semis", "WDC": "semis",
+    "SKHX": "semis", "SKHY": "semis", "SKHYNIX": "semis", "SAMSUNG": "semis",
+    "SNDK": "semis", "WDC": "semis",
     "SOXL": "semis", "SOXS": "semis", "SMH": "semis",
     "ARM": "semis", "AVGO": "semis", "MRVL": "semis", "QCOM": "semis",
     "AMAT": "semis", "LRCX": "semis", "ASML": "semis", "UMC": "semis",
     "GLW": "semis", "LITE": "semis", "AAOI": "semis", "NOK": "semis",
-    "DELL": "semis", "CBRS": "semis",
+    "DELL": "semis", "CBRS": "semis", "ZHONGJI": "semis", "COHR": "semis",
+    "CSOPSKHYNIX2L": "semis",
     # 科技巨头与 AI（巨头/云软件/AI 算力与能源基建/组合 ETF）
     "AAPL": "mega", "MSFT": "mega", "META": "mega", "AMZN": "mega",
     "TSLA": "mega", "GOOGL": "mega", "NFLX": "mega",
@@ -78,7 +80,7 @@ SECTOR_MAP: dict[str, str] = {
     "ZHIPU": "asia", "MINIMAX": "asia", "RELIANCE": "asia",
     # 宏观资产（贵金属/能源/工业金属 + 外汇；美元-商品联动）
     "GOLD": "macro", "SILVER": "macro", "PLATINUM": "macro", "PALLADIUM": "macro",
-    "CL": "macro", "BRENTOIL": "macro", "NATGAS": "macro", "HO": "macro",
+    "CL": "macro", "BRENTOIL": "macro", "BZ": "macro", "NATGAS": "macro", "HO": "macro",
     "COPPER": "macro", "URNM": "macro", "XLE": "macro", "CVX": "macro",
     "EUR": "macro", "JPY": "macro", "GBP": "macro",
     # BN TradFi 永续独有 base（现货命名变体 + FX 货币对；HL 同类已上行入典）：
@@ -93,7 +95,7 @@ SECTOR_MAP: dict[str, str] = {
     "EWY": "frontier", "KORU": "frontier", "EWZ": "frontier",
     "EWT": "frontier", "EWJ": "frontier", "HYUNDAI": "frontier",
     "RKLB": "frontier", "SPCX": "frontier",
-    "UNITREE": "frontier", "ANT": "frontier", "SHEIN": "frontier",
+    "UNITREE": "frontier", "ANT": "frontier", "SHEIN": "frontier", "OPENAI": "frontier",
     "JIO": "frontier", "OURA": "frontier", "GME": "frontier", "RIVN": "frontier",
     # 医药健康（药企/健康消费/生物科技 ETF）
     "LLY": "health", "MRNA": "health", "HIMS": "health", "TWST": "health", "XBI": "health",
