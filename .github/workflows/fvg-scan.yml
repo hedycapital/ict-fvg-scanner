@@ -62,7 +62,10 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SYMBOLS: ${{ vars.SYMBOLS }}
           MIN_VOLUME_USDC: ${{ vars.MIN_VOLUME_USDC || '10000000' }}
-          TOP_N: ${{ vars.TOP_N || '0' }}
+          # 默认 100（非 0）：v6 BN 冷启动 256 标的×2 周期×w10 ≈ 5120 > fapi 2400/min
+          # → 首轮 429 退避超 timeout(10min) 死循环；热启动 probe 仅 w1，观察后
+          # 可在 repo Vars 显式设 TOP_N=0 放开全宇宙（Vars 优先于默认值）
+          TOP_N: ${{ vars.TOP_N || '100' }}
           # 推送显示时区：runner 系统时区恒为 UTC，必须显式指定（repo Vars 可覆盖）
           TIMEZONE: ${{ vars.TIMEZONE || 'Asia/Shanghai' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}

@@ -10,7 +10,23 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-INTERVAL_MS = 1_800_000  # 30m 周期（毫秒）；与 TIMEFRAME 默认值同步修改，全局唯一常量
+# 周期单位 → 毫秒宽度（interval_to_ms 唯一换算源；月/周周期不支持——YAGNI）
+_INTERVAL_UNIT_MS = {"m": 60_000, "h": 3_600_000, "d": 86_400_000}
+
+
+def interval_to_ms(interval: str) -> int:
+    """周期字符串 → 毫秒宽度："30m" → 1_800_000 / "1h" → 3_600_000 / "4h" / "1d"。
+
+    数值前缀 + 单位后缀解析；非法格式（空/无单位/非数字/零）抛 ValueError。
+    调用方（config 校验 / Candle.from_raw / 池龄换算）的唯一周期换算入口。
+    """
+    s = interval.strip().lower()
+    unit = _INTERVAL_UNIT_MS.get(s[-1]) if len(s) >= 2 else None
+    if unit is not None and s[:-1].isdigit():
+        n = int(s[:-1])
+        if n > 0:
+            return n * unit
+    raise ValueError(f"非法周期: {interval!r}（期望如 30m / 1h / 4h / 1d）")
 
 
 class Direction(str, Enum):
@@ -59,10 +75,12 @@ class Candle:
     close_time: int   # 收盘时间 ms UTC（用于已收盘判定）
 
     @classmethod
-    def from_hyperliquid(cls, k: dict) -> Candle:
-        """从 Hyperliquid candleSnapshot 对象构造：{"t","o","h","l","c","v"}（价格为 str）。
+    def from_raw(cls, k: dict, interval_ms: int) -> Candle:
+        """从原始 K 线 dict 构造（HL candleSnapshot / Binance fapi 归一化后的统一契约）：
+        {"t","o","h","l","c","v"}（t 为 int ms，价格为 str）。
 
-        HL 无 close_time 字段，由开盘时间 + 周期推导（1h 对齐 UTC 整点刻度）。
+        各源均无独立 close_time，由开盘时间 + 周期毫秒宽度推导（已收盘判定依赖）。
+        interval_ms 必传：调用方按真实周期传 interval_to_ms(tf)，本类零周期假设。
         """
         t = int(k["t"])
         return cls(
@@ -72,7 +90,7 @@ class Candle:
             low=float(k["l"]),
             close=float(k["c"]),
             volume=float(k["v"]),
-            close_time=t + INTERVAL_MS,
+            close_time=t + interval_ms,
         )
 
     @property
@@ -115,12 +133,15 @@ class FvgEvent:
     ma_cluster：事件 K 线处 MA20/MA60 是否聚拢（均线簇）。
     仅 SWEEP 事件填充（keyshotvv 策略：均线簇 + 大级别流动性扫荡 ≈ 趋势反转），
     FVG 事件恒为 False。
+    interval：事件所属周期（"1h"/"4h"，多周期编排层打标）；检测器纯函数
+    不填此字段（零周期假设），空串 = 未打标（单周期上下文）。
     """
 
     event_type: EventType
     box: Box
     candle_open_time: int  # 事件发生的 K 线 open_time ms
     ma_cluster: bool = False
+    interval: str = ""
 
 
 @dataclass(slots=True)

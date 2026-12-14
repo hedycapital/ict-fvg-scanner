@@ -1,11 +1,13 @@
 """verify 子命令：TV 一致性人工比对工具。
 
-输出三段内容，供用户在 TradingView `HIP3XYZ:<ASSET>USDC.P` 30m 图表上逐项核对：
+输出三段内容，供用户在 TradingView 图表上逐项核对
+（HIP-3 → `HIP3XYZ:<ASSET>USDC.P` / Binance → `BINANCE:<ASSET>USDT.P`）：
   ① 最新 3 根已收盘 K 线 OHLC   —— 数据同源对齐
   ② 当前活跃缺口（老→新）      —— 对照 TV 图表上现存的 FVG 盒子
   ③ 近期事件日志                —— 对照 TV 上已消失（被回补/挤出）的盒子
 
-用法: python -m ict_scanner verify --symbol xyz:TSLA --limit 1500
+用法: python -m ict_scanner verify --symbol xyz:TSLA --limit 500
+      python -m ict_scanner verify --symbol bn:TSLA --interval 1h --limit 500
 """
 
 from __future__ import annotations
@@ -13,11 +15,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 
+from .binance_client import BinanceClient
 from .fvg_detector import detect_fvg_events
 from .hyperliquid_client import HyperliquidClient
-from .models import Candle, Direction, EventType
+from .models import Candle, Direction, EventType, interval_to_ms
 from .notifier import tv_chart_symbol
-from .symbols import normalize_symbol
+from .symbols import is_binance, normalize_symbol
 
 _EVENT_LABEL = {
     EventType.FORMATION: "形成",
@@ -39,10 +42,13 @@ def _fmt_price(v: float) -> str:
 
 def run_verify(symbol: str, limit: int, interval: str) -> int:
     coin = normalize_symbol(symbol, "xyz")
-    client = HyperliquidClient()
+    # 按域路由数据源（与 run_scan 的 client_of 同语义）；verify 工具不消费 .env 的
+    # API 地址覆盖，统一官方域名（TV 比对的数据同源原则不受反代影响）
+    client = BinanceClient() if is_binance(coin) else HyperliquidClient()
     raw = client.get_klines(coin, interval, limit)
     now_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
-    candles = [Candle.from_hyperliquid(k) for k in raw]
+    tf_ms = interval_to_ms(interval)
+    candles = [Candle.from_raw(k, tf_ms) for k in raw]
     closed = [c for c in candles if c.close_time <= now_ms]
 
     print(f"═══ verify {coin} {interval} ═══")
@@ -82,7 +88,9 @@ def run_verify(symbol: str, limit: int, interval: str) -> int:
 
 
 def build_verify_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    parser.add_argument("--symbol", default="xyz:TSLA", help="标的，如 xyz:TSLA（可省略前缀写 TSLA）")
-    parser.add_argument("--limit", type=int, default=1500, help="拉取 K 线根数（默认 1500 ≈ 31 天的 30m K 线）")
-    parser.add_argument("--interval", default="30m", help="K 线周期（默认 30m，与生产一致）")
+    parser.add_argument("--symbol", default="xyz:TSLA",
+                        help="标的，如 xyz:TSLA / bn:TSLA（可省略前缀写 TSLA，默认 xyz 域）")
+    parser.add_argument("--limit", type=int, default=500,
+                        help="拉取 K 线根数（默认 500 ≈ 20 天的 1h K 线）")
+    parser.add_argument("--interval", default="1h", help="K 线周期（默认 1h，与生产双周期一致）")
     return parser

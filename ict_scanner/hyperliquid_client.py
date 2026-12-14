@@ -19,7 +19,7 @@ import time
 
 import requests
 
-from .models import INTERVAL_MS
+from .models import interval_to_ms
 
 API_URL = "https://api.hyperliquid.xyz"
 DEFAULT_TIMEOUT = 15
@@ -83,17 +83,19 @@ class HyperliquidClient:
         interval: str,
         limit: int,
         end_time: int | None = None,
-        interval_ms: int = INTERVAL_MS,
+        interval_ms: int | None = None,
     ) -> list[dict]:
         """拉取 K 线原始数组（升序，元素为 {"t","o","h","l","c","v"} dict）。
 
-        与原币安客户端同签名：limit 根 → 换算为对齐周期边界的时间范围
-        （startTime 取整到周期开盘刻度），恰好返回最近 limit 根 + 当前未收盘那根。
+        limit 根 → 换算为对齐周期边界的时间范围（startTime 取整到周期开盘刻度），
+        恰好返回最近 limit 根 + 当前未收盘那根。
         end_time 为毫秒时间戳，缺省用当前时间。
-        interval_ms：周期毫秒宽度（日线等非默认周期传对应值，默认 30m 向后兼容）。
+        interval_ms：周期毫秒宽度，None → interval_to_ms(interval) 推导
+        （与 BinanceClient 同签名；HL 需要它做 startTime 换算，显式传可省解析）。
         """
         end = end_time if end_time is not None else int(time.time() * 1000)
-        start = (end - limit * interval_ms) // interval_ms * interval_ms
+        step = interval_ms if interval_ms is not None else interval_to_ms(interval)
+        start = (end - limit * step) // step * step
         data = self._info_json({
             "type": "candleSnapshot",
             "req": {

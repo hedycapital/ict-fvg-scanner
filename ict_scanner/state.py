@@ -1,24 +1,29 @@
-"""扫描状态持久化。
+"""扫描状态持久化（v4：多周期嵌套结构）。
 
 关键设计（防静默漏检）：
   state 必须保存【活跃盒子 + 活跃流动性池】而不只是时间戳——窗口外形成的
   "悬空缺口 / 悬空池"不在重算窗口内，若只存时间戳，其被触及/扫荡的
   那一轮会漏检。重算时把 state 盒子/池注入对应检测器。
 
-结构（每标的独立）：
+结构（标的 × 周期 双维度，v4 起每标的每周期独立游标/盒子/池）：
   {
-    "version": 3,
+    "version": 4,
     "symbols": {
       "xyz:TSLA": {
-        "last_candle_open_utc": 1699999999000,   # 最后已处理 K 线 open_time ms
-        "boxes": [                                # 活跃 FVG 盒子（老→新序）
-          {"direction": "BULL", "bottom": 101.0, "top": 104.0,
-           "formed_at_open_time": 1699999999000}
-        ],
-        "pools": [                                # 活跃流动性池（bottom==top=池价）
-          {"direction": "BEAR", "bottom": 176.56, "top": 176.56,
-           "formed_at_open_time": 1699999999000}
-        ]
+        "intervals": {
+          "1h": {
+            "last_candle_open_utc": 1699999999000,   # 该周期最后已处理 K 线 open_time ms
+            "boxes": [                                # 活跃 FVG 盒子（老→新序）
+              {"direction": "BULL", "bottom": 101.0, "top": 104.0,
+               "formed_at_open_time": 1699999999000}
+            ],
+            "pools": [                                # 活跃流动性池（bottom==top=池价）
+              {"direction": "BEAR", "bottom": 176.56, "top": 176.56,
+               "formed_at_open_time": 1699999999000}
+            ]
+          },
+          "4h": { ... }
+        }
       }
     }
   }
@@ -35,8 +40,8 @@ from pathlib import Path
 
 from .models import Box, Direction
 
-# v3：周期 1h → 30m（时间刻度失配）+ 新增流动性池持久化，强制全量冷启动重建
-_STATE_VERSION = 3
+# v4：1h/4h 双周期（v3 单周期扁平结构 → 按周期嵌套分桶），强制全量冷启动重建
+_STATE_VERSION = 4
 
 
 def _box_from_json(b: dict) -> Box:
@@ -58,28 +63,34 @@ def _box_to_json(b: Box) -> dict:
 
 
 class ScanState:
-    """内存态：symbol → (last_candle_open_utc, boxes, pools)。"""
+    """内存态：symbol → {interval → (last_candle_open_utc, boxes, pools)}。"""
 
     def __init__(self) -> None:
         self._data: dict[str, dict] = {}
 
-    def get(self, symbol: str) -> tuple[int, list[Box], list[Box]] | None:
-        """返回 (最后K线时间, 活跃盒子, 活跃池)；无记录返回 None。"""
+    def get(self, symbol: str, interval: str) -> tuple[int, list[Box], list[Box]] | None:
+        """返回 (最后K线时间, 活跃盒子, 活跃池)；该标的该周期无记录返回 None。"""
         entry = self._data.get(symbol)
         if entry is None:
             return None
-        boxes = [_box_from_json(b) for b in entry.get("boxes", [])]
-        pools = [_box_from_json(p) for p in entry.get("pools", [])]
-        return int(entry["last_candle_open_utc"]), boxes, pools
+        unit = entry.get("intervals", {}).get(interval)
+        if unit is None:
+            return None
+        boxes = [_box_from_json(b) for b in unit.get("boxes", [])]
+        pools = [_box_from_json(p) for p in unit.get("pools", [])]
+        return int(unit["last_candle_open_utc"]), boxes, pools
 
     def set(
         self,
         symbol: str,
+        interval: str,
         last_candle_open_utc: int,
         boxes: list[Box],
         pools: list[Box] | None = None,
     ) -> None:
-        self._data[symbol] = {
+        """写入单 (标的, 周期) 单元；同标的异周期互不影响。"""
+        entry = self._data.setdefault(symbol, {"intervals": {}})
+        entry["intervals"][interval] = {
             "last_candle_open_utc": last_candle_open_utc,
             "boxes": [_box_to_json(b) for b in boxes],
             "pools": [_box_to_json(p) for p in (pools or [])],
@@ -87,21 +98,31 @@ class ScanState:
 
     @property
     def symbol_count(self) -> int:
+        """标的数（推送统计口径：与宇宙标的对齐）。"""
         return len(self._data)
 
-    def clamp(self, cutoff_open: int) -> int:
-        """游标钳制：落后于 cutoff_open 的标的推进游标到 cutoff_open（盒子/池保留）。
+    @property
+    def unit_count(self) -> int:
+        """(标的, 周期) 单元数（钳制日志/进度口径）。"""
+        return sum(len(e.get("intervals", {})) for e in self._data.values())
+
+    def clamp(self, cutoff_by_interval: dict[str, int]) -> int:
+        """游标钳制：落后于所属周期 cutoff 的单元推进游标（盒子/池保留）。
 
         昼夜切换场景（本地↔CI 交替接管）：接手方游标落后对方一整个停机周期，
-        直接追赶会重推全部积压事件。钳制后只扫 cutoff 之后的近期 K 线，
-        检测上下文由重算窗口下限（min_analysis_window）保证完整。
-        cutoff_open 必须为周期边界对齐值（调用方保证）。返回被钳制的标的数。
+        直接追赶会重推全部积压事件。每周期独立 cutoff（1h/4h 边界刻度不同），
+        单元按自身 interval 查表钳制；cutoff_by_interval 缺该周期 → 跳过不钳制。
+        cutoff_open 必须为该周期边界对齐值（调用方保证）。返回被钳制的单元数。
         """
         clamped = 0
         for entry in self._data.values():
-            if int(entry["last_candle_open_utc"]) < cutoff_open:
-                entry["last_candle_open_utc"] = cutoff_open
-                clamped += 1
+            for tf, unit in entry.get("intervals", {}).items():
+                cutoff = cutoff_by_interval.get(tf)
+                if cutoff is None:
+                    continue
+                if int(unit["last_candle_open_utc"]) < cutoff:
+                    unit["last_candle_open_utc"] = cutoff
+                    clamped += 1
         return clamped
 
 
@@ -115,14 +136,17 @@ def load_state(path: Path) -> ScanState:
         if raw.get("version") != _STATE_VERSION:
             return state
         for symbol, entry in raw.get("symbols", {}).items():
-            if not isinstance(entry, dict) or "last_candle_open_utc" not in entry:
-                continue
-            state.set(
-                symbol,
-                int(entry["last_candle_open_utc"]),
-                [_box_from_json(b) for b in entry.get("boxes", [])],
-                [_box_from_json(p) for p in entry.get("pools", [])],
-            )
+            intervals = entry.get("intervals", {}) if isinstance(entry, dict) else {}
+            for tf, unit in intervals.items():
+                if not isinstance(unit, dict) or "last_candle_open_utc" not in unit:
+                    continue
+                state.set(
+                    symbol,
+                    tf,
+                    int(unit["last_candle_open_utc"]),
+                    [_box_from_json(b) for b in unit.get("boxes", [])],
+                    [_box_from_json(p) for p in unit.get("pools", [])],
+                )
     except (json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError):
         return ScanState()  # 损坏 → 冷启动
     return state

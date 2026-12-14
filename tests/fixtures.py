@@ -1,20 +1,25 @@
 """测试夹具：K 线 / 盒子 / 流动性池构造辅助。
 
-时间戳从 1_000_000_000_000 起，每根 +30 分钟（1_800_000 ms），与生产周期一致。
-价格用简单十进制值，人工可验证。
+时间戳从 1_000_000_000_000 起，默认每根 +30 分钟（1_800_000 ms）；
+多周期场景用 retime 重排为 1h/4h 步长（检测逻辑与时间间距无关，
+仅游标/窗口计算依赖 step_ms）。价格用简单十进制值，人工可验证。
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ict_scanner.models import Box, Candle, Direction, EventType, FvgEvent
 
 BASE_TIME = 1_000_000_000_000
-STEP_MS = 1_800_000  # 30 分钟（与生产 INTERVAL_MS 一致）
-DAILY_STEP_MS = 86_400_000  # 1 天（与生产日线 _DAILY_INTERVAL_MS 一致）
+STEP_MS = 1_800_000  # 30 分钟
+TF1H_MS = 3_600_000           # 1h（生产双周期之一）
+TF4H_MS = 14_400_000          # 4h（生产双周期之一）
+DAILY_STEP_MS = 86_400_000  # 1 天（与生产日线 interval_to_ms("1d") 一致）
 
 
 def make_candle(index: int, o: float, h: float, l: float, c: float) -> Candle:
-    """按序号构造 K 线：index 0 为窗口第一根，open_time 随序号递增。"""
+    """按序号构造 K 线：index 0 为窗口第一根，open_time 随序号递增（30m 步长）。"""
     assert h >= max(o, c) and l <= min(o, c), f"K 线 #{index} 非法: OHLC={o},{h},{l},{c}"
     assert h >= l
     return Candle(
@@ -26,6 +31,28 @@ def make_candle(index: int, o: float, h: float, l: float, c: float) -> Candle:
         volume=1.0,
         close_time=BASE_TIME + index * STEP_MS + STEP_MS - 1,
     )
+
+
+def retime(candles: list[Candle], step_ms: int) -> list[Candle]:
+    """序列重排为指定周期步长（open_time/close_time 重写，OHLCV 不动）。
+
+    双周期场景：同一 OHLC 语义分别在 1h/4h 时间轴上回放，
+    游标/窗口换算按各自 step_ms（与生产 interval_to_ms 一致）。
+    """
+    return [
+        replace(c, open_time=BASE_TIME + i * step_ms,
+                close_time=BASE_TIME + i * step_ms + step_ms - 1)
+        for i, c in enumerate(candles)
+    ]
+
+
+def append_candle(seq: list[Candle], step_ms: int, **ohlc) -> Candle:
+    """在 seq 时间轴末尾追加一根新 K 线（open_time 紧接 seq[-1] 下一根）。
+
+    单根 retime([c], step)[0] 会把 open_time 重置到 BASE_TIME（枚举索引 0 语义），
+    "序列续接新 K 线"场景必须并入完整序列重排——本函数封装该陷阱。
+    """
+    return retime(seq + [make_candle(len(seq), **ohlc)], step_ms)[-1]
 
 
 def make_box(
@@ -151,17 +178,24 @@ def daily_ma_sequence(last20_close: float, base_close: float = 100.0) -> list[Ca
     ]
 
 
-class MockClient:
-    """鸭子类型替代 HyperliquidClient：按调用顺序返回预置 klines，记录调用参数。"""
+class MockMultiClient:
+    """鸭子类型替代 HyperliquidClient/BinanceClient：按 interval 分队列返回预置 klines。
 
-    def __init__(self, responses: list[list[list]]):
-        self._responses = responses
+    responses: {interval: [第1次调用返回, 第2次调用返回, ...]}；每个队列独立消耗。
+    calls 记录 (interval, limit) 序列——双周期拉取次序断言用。
+    """
+
+    def __init__(self, responses: dict[str, list[list]]):
+        self._queues = {k: list(v) for k, v in responses.items()}
+        self._idx: dict[str, int] = {k: 0 for k in responses}
         self.calls: list[dict] = []
 
     def get_klines(self, symbol: str, interval: str, limit: int, end_time=None,
                    interval_ms=None) -> list[list]:
         self.calls.append({"symbol": symbol, "interval": interval, "limit": limit})
-        idx = len(self.calls) - 1
-        if idx >= len(self._responses):
-            raise AssertionError("MockClient 响应队列耗尽")
-        return self._responses[idx]
+        queue = self._queues.get(interval)
+        idx = self._idx.get(interval, 0)
+        self._idx[interval] = idx + 1
+        if queue is None or idx >= len(queue):
+            raise AssertionError(f"MockMultiClient {interval} 响应队列耗尽")
+        return queue[idx]

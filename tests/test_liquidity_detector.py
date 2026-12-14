@@ -189,6 +189,39 @@ class TestLiquidityDetector(unittest.TestCase):
         self.assertEqual(seq, seq_snapshot, "入参 K 线不得被修改")
         self.assertEqual(init, init_snapshot, "入参初始池不得被修改")
 
+    # ------------------------------------------------------------------
+    # T61 池龄按真实周期换算：age = 时间差 // interval_ms（多周期调用契约）。
+    # 池 formed_at index 0、max_pool_age=1、flat 无关 K 线：
+    #   4h（interval_ms=14_400_000）→ index 8（距 4h）age=1 存活；
+    #   index 16（距 8h）age=2 淘汰；同序列按默认 30m → index 8 时 age=8 早淘汰。
+    # ------------------------------------------------------------------
+    def test_t61_pool_age_scaled_by_interval_ms(self):
+        def flat(i: int):
+            return make_candle(i, o=104, h=104.5, l=103.8, c=104.2)
+
+        alive = detect_liquidity_events(
+            [flat(i) for i in range(9)],
+            initial_pools=[make_pool(Direction.BEAR, 105.0, formed_at_index=0)],
+            max_pool_age=1, interval_ms=14_400_000,
+        )
+        self.assertEqual([p.bottom for p in alive.pools], [105.0],
+                         "index 8 距形成恰 4h → age=1 ≤ max_pool_age → 存活")
+
+        dead = detect_liquidity_events(
+            [flat(i) for i in range(17)],
+            initial_pools=[make_pool(Direction.BEAR, 105.0, formed_at_index=0)],
+            max_pool_age=1, interval_ms=14_400_000,
+        )
+        self.assertEqual(dead.pools, [], "index 16 距形成 8h → age=2 > 1 → 淘汰")
+
+        legacy = detect_liquidity_events(
+            [flat(i) for i in range(9)],
+            initial_pools=[make_pool(Direction.BEAR, 105.0, formed_at_index=0)],
+            max_pool_age=1,  # 默认 interval_ms=1_800_000（30m）
+        )
+        self.assertEqual(legacy.pools, [],
+                         "默认 30m 换算：index 8 → age=8 早淘汰（周期语义差异锚定）")
+
 
 if __name__ == "__main__":
     unittest.main()

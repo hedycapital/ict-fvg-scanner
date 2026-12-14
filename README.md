@@ -1,13 +1,15 @@
 # ICT 流动性雷达（FVG 缺口 + EQH/EQL 扫荡）
 
-**Hyperliquid HIP-3 Trade[XYZ]**（美股代币 / 大宗商品 / 外汇永续）双检测扫描系统，
-扫描 **30 分钟已收盘 K 线**：
+**Hyperliquid HIP-3 Trade[XYZ]**（美股代币 / 大宗商品 / 外汇永续）+
+**Binance TradFi 永续** 双数据源、**1h + 4h 双周期**检测扫描系统：
 
 - **FVG 缺口**（TradingView Pine Script「ICT 大周期缺口雷达」1:1 移植）：
   检测缺口形成（仅后台记录）与**价格回补触及**（推送）
 - **流动性扫荡**（keyshotvv「ICT+PA 流动性策略」移植）：检测 **EQH/EQL 流动性池**
   被刺穿收回的扫荡事件（推送），附**信号蜡烛确认**、**⚡均线簇共振**与
   **✅顺日线/⚠️逆日线排列**标注
+- **双周期独立检测**：每周期独立游标/窗口/检测，事件合并推送
+  （同标的每周期各 1 行代表事件，🕐1h/🕐4h 标注区分）
 
 经 **Windows 任务计划**每 30 分钟自动运行，Telegram 推送。
 
@@ -33,22 +35,30 @@
 
 ## 数据源与标的宇宙
 
-- **Hyperliquid HIP-3**：`api.hyperliquid.xyz` 公开 info 端点（无需密钥、不按地区封锁）
+- **Hyperliquid HIP-3**：`api.hyperliquid.xyz` 公开 info 端点（无需密钥、不按地区封锁），
+  canonical 名 `xyz:TSLA`
 - **Trade[XYZ]（dex=xyz）**：约 143 个市场——美股代币（TSLA/NVDA/...）、ETF/指数
   （SP500/SOXL/...）、大宗商品（GOLD/SILVER/BRENTOIL/NATGAS/...）、外汇（EUR/GBP/JPY/...）
-- 排除加密货币：HIP-3 为非加密资产永续；主流币在 HL 主 dex，不在本系统扫描范围
-- 过滤 `isDelisted` 后按 24h 成交额降序，**流动性硬门槛 `MIN_VOLUME_USDC`
-  默认 10000000**（keyshotvv 纪律：低量小众品种波动失控不交易；设 0 = 全市场），
-  `TOP_N` 可再截断；白名单 `SYMBOLS` 显式指定时不受限
+- **Binance TradFi 永续**：`fapi.binance.com` 公开行情（无需 API Key），
+  `exchangeInfo` 过滤 `contractType=='TRADIFI_PERPETUAL'`（约 256 个），
+  canonical 名 `bn:TSLA`；klines 12 字段数组 → HL-schema 归一化，下游零感知
+- **重叠去重**：同 base（TSLA）只留 HL；`GOLD`（HL）与 `XAUUSD`（BN）命名不同各自保留
+- 排除加密货币：两源均为非加密资产永续；主流币不在本系统扫描范围
+- **流动性硬门槛 `MIN_VOLUME_USDC` 默认 10000000**（HL 用 USDC 口径 / BN 用 USDT
+  口径的 24h quoteVolume，两源独立适用；keyshotvv 纪律：低量小众品种波动失控
+  不交易；设 0 = 全市场），`TOP_N` 两源独立截断；白名单 `SYMBOLS` 显式指定时
+  不受限（`bn:` 前缀路由 Binance 域，裸名默认 xyz 域）；BN 拉取失败自动降级
+  HL-only（第二源不瘫痪主链路）
 
 ## TradingView 符号映射（推送链接）
 
-| HIP-3 标的 | TV 交易所符号 | 推送链接 |
+| 标的 | TV 交易所符号 | 推送链接 |
 |---|---|---|
 | `xyz:TSLA` | `HIP3XYZ:TSLAUSDC.P` | `https://www.tradingview.com/chart/?symbol=HIP3XYZ%3ATSLAUSDC.P` |
 | `xyz:GOLD` | `HIP3XYZ:GOLDUSDC.P` | 同规则 |
+| `bn:TSLA` | `BINANCE:TSLAUSDT.P` | TV 交易所名 `BINANCE` + quote + `.P` |
 
-规则：`HIP3` + dex 大写 为 TV 交易所名，合约后缀 `USDC.P`。仅 Trade[XYZ] 被 TV 收录。
+HIP-3 规则：`HIP3` + dex 大写 为 TV 交易所名，合约后缀 `USDC.P`。仅 Trade[XYZ] 被 TV 收录。
 
 ## 检测逻辑
 
@@ -93,18 +103,24 @@ bear 缺口:     c0.high < c2.low  且 c1 阴线 且 位移通过 → 盒子 [c0
 ## 架构：无状态重算 + State 持久化
 
 ```
-每轮: 拉 N 根已收盘 K 线 → FVG + 流动性双检测器全量重算 → 合并窗口事件
-      → Telegram 推送（评分/板块/折叠渲染） → state 落盘
+每轮: 双源解析宇宙 → 按标的并发（bn: 前缀路由 Binance，否则 Hyperliquid）
+      → 每周期独立 probe/窗口拉数 → FVG + 流动性双检测器重算 → 事件合并（🕐 打标）
+      → Telegram 推送（评分/板块/折叠渲染，每标的每周期 1 行代表） → state 落盘
 ```
 
-- **state.json**（version 3）保存每标的 `最后处理K线时间 + 活跃盒子 + 活跃池`——
-  窗口外的"悬空缺口 / 悬空池"依赖 state 注入才不漏检（关键设计）
+- **state.json**（version 4，按周期分桶）保存每标的每周期
+  `最后处理K线时间 + 活跃盒子 + 活跃池`——窗口外的"悬空缺口 / 悬空池"
+  依赖 state 注入才不漏检（关键设计）
+- **标的为任务单元**：任一周期抛异常 → 整标的本轮缺席 → 两周期 state 都不推进
+  → 下轮重扫不重复推送（失败隔离 + 先推送后落盘联合保证）
 - **pending 摆动点不持久化**：单摆动点（待配对）有效期 = `MAX_POOL_AGE`，
   热启动窗口下限 = `max(MAX_POOL_AGE, MA慢线60) + 5` 保证其必落在重算窗口内，
   配对不漏（自愈式）
 - **先推送后落盘**：推送失败 → 非零退出 → 不落盘 → 下轮窗口自动重推（宁重勿漏）
-- **冷启动降级**：state 丢失时全量重算但只推最新一根的事件（防历史轰炸）
-- **HL 无 close_time**：已收盘判定用 `开盘时间 + 30m <= now` 推导（不猜周期）
+- **冷启动降级**：state 丢失时全量重算但只推最新一根的事件（防历史轰炸）；
+  某周期已收盘根数 <3 → 该周期缺席不拖死其他周期
+- **已收盘判定**：`开盘时间 + 周期ms <= now` 推导（HL/BN 均无 close_time 字段，
+  不猜周期；周期换算统一走 `interval_to_ms`）
 - **日线顺大势标注**：仅 pushable 含 SWEEP 的标的惰性拉 `1d`×80 根（每轮通常
   0~5 个请求），以最近一根**已收盘**日线算 MA20/MA60 排列 vs 扫荡预期方向 →
   ✅顺日线 / ⚠️逆日线；相对差 ≤ `MA_CLUSTER_TOLERANCE` 或不足 60 根已收盘日线
@@ -175,19 +191,19 @@ commodity 大宗商品 / frontier 韩股加密前沿 / other 兜底（永远排�
 
 ```
 ict_scanner/
-  models.py            # 数据模型 + 展示层领域语义（ref_price/zone_status，无 I/O）
-  config.py            # env 加载 + 自解析 .env
+  models.py            # 数据模型 + 展示层领域语义（ref_price/zone_status/interval_to_ms，无 I/O）
+  config.py            # env 加载 + 自解析 .env（TIMEFRAMES 双周期 / BN_API_URL）
   hyperliquid_client.py # HL /info 客户端（candleSnapshot / metaAndAssetCtxs，429 退避）
+  binance_client.py    # ★ BN fapi 客户端（TradFi 永续宇宙 + klines HL-schema 归一化）
   fvg_detector.py      # FVG Pine 1:1 移植核心（纯函数）
-  liquidity_detector.py # ★ 流动性池 + 扫荡检测（keyshotvv 策略，纯函数）
-  ranking.py           # ★ v4 展示层评分（板块映射/100 分共振评分/时效折叠，纯函数）
-  state.py             # state 原子读写（v3：盒子+池；损坏降级冷启动）
-  symbols.py           # 白名单优先，否则 xyz dex 全宇宙按成交额排序 + 硬门槛
-  notifier.py          # Telegram HTML 推送（高优区+板块版式 + 4000 字符分片 × 3 次重试）
-  scanner.py           # 编排层（双检测器合并 + 窗口下限 + DRY_RUN 状态标注）
+  liquidity_detector.py # ★ 流动性池 + 扫荡检测（keyshotvv 策略，纯函数；池龄按周期换算）
+  ranking.py           # ★ 展示层评分（板块映射/100 分共振评分/时效折叠，纯函数）
+  state.py             # state 原子读写（v4：标的×周期分桶；损坏降级冷启动）
+  symbols.py           # 双源宇宙合并（HL 优先 + BN 补集去重 / 白名单 / 硬门槛 / 降级）
+  notifier.py          # Telegram HTML 推送（双周期代表行 + 🕐 标注 + 分片 × 3 次重试）
+  scanner.py           # 编排层（双周期独立游标/窗口 + 日线惰性共享 + DRY_RUN）
   cli.py / cli_verify.py / __main__.py
-tests/                 # 44 个单测（FVG T1~T18 / 窗口 T11~T14, T43~T45 / 推送 T15~T20, T30,
-                       # T40~T53 / 流动性 T21~T29）
+tests/                 # 90 个单测（FVG / 窗口 / 流动性 / 推送 / BN 客户端 / 宇宙合并 / state v4）
 register_task.ps1 / run_scan.bat / run_scan_hidden.vbs   # Windows 任务计划链
 ```
 
@@ -196,11 +212,12 @@ register_task.ps1 / run_scan.bat / run_scan_hidden.vbs   # Windows 任务计划�
 ```bash
 pip install -r requirements.txt
 
-# 1. TV 一致性比对（最重要，30m 周期）
+# 1. TV 一致性比对（默认 1h 周期；bn: 前缀自动路由 Binance 数据源）
 python -m ict_scanner verify --symbol xyz:TSLA
+python -m ict_scanner verify --symbol bn:TSLA --interval 1h --limit 500
 
 # 2. 试运行（不推送不落盘）
-DRY_RUN=1 SYMBOLS=xyz:TSLA,xyz:GOLD python -m ict_scanner scan
+DRY_RUN=1 SYMBOLS=xyz:TSLA,bn:XAU python -m ict_scanner scan
 
 # 3. 生产（需先配置 .env，参考 .env.example）
 python -m ict_scanner scan
@@ -322,12 +339,24 @@ UTC 30m 刻度对齐，**理论零差异**；本流程为人工最终确认。
   ——顺大势纪律落地为决策辅助信息（标注不过滤）；惰性拉 `1d`×80（仅含 SWEEP
   标的，零 SWEEP 轮次零额外请求）；缠绕容差复用 `MA_CLUSTER_TOLERANCE`；
   不足 60 根已收盘日线降级缠绕
-- **v4（2026-12-01，本次）**：推送重构——100 分共振评分 + 状态标签 + 板块联动 +
+- **v4（2026-12-01）**：推送重构——100 分共振评分 + 状态标签 + 板块联动 +
   时效折叠。`ranking.py`（板块映射/评分/时效/代表事件制）+ `models.py`
   （`ref_price`/`ZoneStatus`/`zone_status` 提升为领域语义）+ notifier 纯渲染重写
   （高优狙击区/板块段/`[i/N]` 分片进度/`(Xm前)` 相对时间，⏳ 退役）。
   **检测器/scanner 数据流/state 宁重勿漏机制零改动**；评分阈值均为模块常量
   （有调参需求再暴露 env）
+- **v6（2026-12-14，本次）**：Binance TradFi 双数据源 + 1h/4h 双周期——
+  1. 新增 `binance_client.py`：fapi TradFi 永续宇宙（`TRADIFI_PERPETUAL` 约 256 个）
+     + klines HL-schema 归一化（下游零感知）；canonical 名 `bn:{base}`
+  2. 周期 30m → **1h+4h 双周期**：`TIMEFRAMES` 配置；每周期独立游标/窗口/检测，
+     事件合并推送（同标的每周期各 1 行代表，🕐 标注区分）
+  3. `INTERVAL_MS` 常量 → `interval_to_ms()`；`MAX_POOL_AGE` 保持 bar 语义按周期换算
+  4. state 版本 3 → 4（标的×周期分桶嵌套结构，强制冷启动重建）
+  5. 推送：事件按周期分组选代表（每标的最多 2 行）；头部口径改"高优信号"（行数）；
+     BN 标的链接 → `binance.com/en/futures/{base}USDT` + TV `BINANCE:{base}USDT.P`
+  6. 宇宙合并：HL 优先 + BN 按 base 去重补集；BN 拉取失败降级 HL-only；
+     `SECTOR_MAP` 预补录 BN 独有 base（贵金属对/FX 对/QQQ/SPY），DRY_RUN dump
+     未入典清单辅助人工补典
 
 ## 扩展点（本期不实现）
 

@@ -48,7 +48,6 @@ from __future__ import annotations
 from dataclasses import replace
 
 from .models import (
-    INTERVAL_MS,
     Box,
     Candle,
     DetectionResult,
@@ -161,6 +160,7 @@ def detect_liquidity_events(
     ma_fast: int = 20,
     ma_slow: int = 60,
     ma_cluster_tolerance: float = 0.003,
+    interval_ms: int = 1_800_000,
 ) -> DetectionResult:
     """对 K 线序列执行流动性池 + 扫荡全量检测（纯函数，逐根模拟）。
 
@@ -171,6 +171,9 @@ def detect_liquidity_events(
         max_pool_age: 池/pending 最大存活 K 线数，超龄静默淘汰。
         ma_fast / ma_slow: 均线簇快慢线周期（默认 20/60，对应频道均线体系）。
         ma_cluster_tolerance: 均线聚拢容差（占价比，如 0.003 = 0.3%）。
+        interval_ms: 周期毫秒宽度（池龄 = 时间差 // interval_ms 换算为 K 线根数）。
+            ⚠️ 默认值 1_800_000（30m）仅为旧测试兼容；多周期生产调用方
+            （scanner）必须显式传真实周期，否则 1h/4h 池龄会被错误放大。
 
     返回:
         DetectionResult：events 仅含 SWEEP（推送白名单过滤后触达）；
@@ -225,7 +228,7 @@ def detect_liquidity_events(
         # ── 阶段 3：超龄淘汰（池与 pending 同规则，静默无事件）────────────
         pools = [
             p for p in pools
-            if (c0.open_time - p.formed_at_open_time) // INTERVAL_MS <= max_pool_age
+            if (c0.open_time - p.formed_at_open_time) // interval_ms <= max_pool_age
         ]
         if pending_high is not None and i - pending_high[0] > max_pool_age:
             pending_high = None

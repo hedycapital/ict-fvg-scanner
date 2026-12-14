@@ -20,10 +20,10 @@ notifier 消费本模块输出渲染 Telegram 消息；检测器 / scanner 数�
     距参考位 ≤1%（含 0）→ +8；|dev| > 5% → 额外 −10（防极端行情追单）
 分级：≥80 S / ≥60 A / 其余 B。
 
-逆日线处理：不折叠不隐藏，评分自然沉底——基础 +20 缺失；高优区硬性要求
-顺日线排列（分数 + 排列 + 可入场三重门槛），B 级仅作板块背景行。
-代表事件制（防同标的刷分）：每标的取最高分事件为代表（参与高优区 /
-共振统计 / 板块行），其余事件计入折叠数；板块方向统计同样按代表事件计。
+逆日线处理：评分自然沉底——基础 +20 缺失；高优区硬性要求顺日线排列
+（分数 + 排列 + 可入场 + SWEEP 四重门槛），未达标标的整轮不推送。
+代表事件制（防同标的刷分）：每标的取最高分事件为代表（参与高优区收录），
+其余事件忽略；板块分组仅为评分共振上下文（SectorContext）计算单元。
 """
 
 from __future__ import annotations
@@ -81,6 +81,14 @@ SECTOR_MAP: dict[str, str] = {
     "CL": "macro", "BRENTOIL": "macro", "NATGAS": "macro", "HO": "macro",
     "COPPER": "macro", "URNM": "macro", "XLE": "macro", "CVX": "macro",
     "EUR": "macro", "JPY": "macro", "GBP": "macro",
+    # BN TradFi 永续独有 base（现货命名变体 + FX 货币对；HL 同类已上行入典）：
+    # 未入典 BN base 落 other 兜底，DRY_RUN dump 清单人工确认后补录
+    "XAU": "macro", "XAG": "macro", "XAUUSD": "macro", "XAGUSD": "macro",
+    "EURUSD": "macro", "GBPUSD": "macro", "USDJPY": "macro", "USDCHF": "macro",
+    "AUDUSD": "macro", "NZDUSD": "macro", "USDCAD": "macro", "USDCNH": "macro",
+    "EURJPY": "macro", "EURGBP": "macro", "GBPJPY": "macro",
+    # BN 独有指数 ETF（与 HL idx 板块联动观察）
+    "QQQ": "idx", "SPY": "idx",
     # 前沿与新经济（区域 ETF/Pre-IPO/航天/meme 新经济）
     "EWY": "frontier", "KORU": "frontier", "EWZ": "frontier",
     "EWT": "frontier", "EWJ": "frontier", "HYUNDAI": "frontier",
@@ -208,23 +216,3 @@ def pick_representative(scored: list[tuple[FvgEvent, int]]) -> tuple[FvgEvent, i
     if not scored:
         return None
     return max(scored, key=lambda p: (p[1], p[0].candle_open_time))
-
-
-def sector_sentiment(events: list[FvgEvent]) -> str:
-    """板块方向共振统计："3/4 偏空 · 共振度高"。
-
-    输入 = 板块内各新鲜标的的代表事件（代表事件制防单标的刷分扭曲统计）。
-    同向占比 ≥75% → 共振度高 / ≥50% → 共振中 / 否则分化；<2 条 → ""（不显示）。
-    """
-    n = len(events)
-    if n < 2:
-        return ""
-    n_bull = sum(1 for e in events if e.box.direction is Direction.BULL)
-    n_bear = n - n_bull
-    if n_bull >= n_bear:
-        maj_n, word = n_bull, "偏多"
-    else:
-        maj_n, word = n_bear, "偏空"
-    ratio = maj_n / n
-    level = "共振度高" if ratio >= 0.75 else ("共振中" if ratio >= 0.5 else "分化")
-    return f"{maj_n}/{n} {word} · {level}"

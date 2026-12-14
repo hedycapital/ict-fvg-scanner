@@ -19,7 +19,8 @@ def _setup_stdio() -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ict_scanner",
-        description="ICT 流动性雷达（Hyperliquid HIP-3 美股代币/商品/外汇 / 30m 已收盘 K 线）",
+        description="ICT 流动性雷达（Hyperliquid HIP-3 + Binance TradFi 双数据源 / "
+                    "1h+4h 双周期已收盘 K 线）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
