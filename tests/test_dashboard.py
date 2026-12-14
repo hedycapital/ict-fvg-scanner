@@ -1,5 +1,5 @@
 """dashboard 单测：全量快照 / state 补全静态标的 / 未推主因标注 /
-已推送与冷却标注 / 评分与 TG 推送同源。
+已推送与冷却标注 / 评分与 TG 推送同源 / 成交额与 hero·trigger 标记 / 冷却游标标签。
 
 与 notifier 测试的关键差异：dashboard._collect 用真实时钟做时效判定
 （无 now 注入点），事件构造一律用 int(time.time()*1000) 而非 BASE_TIME。
@@ -28,7 +28,7 @@ from ict_scanner.config import AppConfig
 from ict_scanner.dashboard import render_dashboard
 from ict_scanner.models import Direction, EventType
 from ict_scanner.ranking import SectorContext, SweepRef, score_event, sector_of
-from ict_scanner.scanner import SymbolOutcome
+from ict_scanner.scanner import IntervalResult, SymbolOutcome
 from ict_scanner.state import ScanState
 
 NOW_MS = int(time.time() * 1000)
@@ -55,10 +55,10 @@ def _sweep(symbol: str, direction: Direction = Direction.BEAR,
     return SymbolOutcome(symbol, [ev], trend, None, last_close)
 
 
-def _render(tmp: Path, outcomes, state, pushed_refs=None) -> dict:
+def _render(tmp: Path, outcomes, state, pushed_refs=None, volumes=None) -> dict:
     """渲染到临时文件 → 提取内嵌 JSON → 解析返回（页面唯一数据源）。"""
     path = tmp / "dashboard.html"
-    render_dashboard(outcomes, state, _config(tmp), pushed_refs or [], path)
+    render_dashboard(outcomes, state, _config(tmp), pushed_refs or [], path, volumes)
     html = path.read_text(encoding="utf-8")
     match = re.search(r"const DATA = (.+?);\s*\n", html, re.DOTALL)
     assert match, "HTML 缺少内嵌 DATA"
@@ -165,6 +165,56 @@ class TestDashboard(unittest.TestCase):
             for token in ("__DATA__", "__REFRESH_S__"):
                 self.assertNotIn(token, html)
             self.assertIn("const REFRESH_S = 60;", html)
+
+    # T-D9 成交额注入：volumes 按 canonical 名对齐（未提供/缺失 → None）
+    def test_t_d9_volume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outcomes = [_sweep("xyz:GOLD"), _sweep("bn:XAU")]
+            data = _render(Path(tmp), outcomes, ScanState(),
+                           volumes={"xyz:GOLD": 1.5e8, "bn:XAU": 2.3e7})
+            by = {e["symbol"]: e for e in data["entries"]}
+            self.assertEqual(by["xyz:GOLD"]["volume"], 1.5e8)
+            self.assertEqual(by["bn:XAU"]["volume"], 2.3e7)
+            # 未提供 volumes → 全部留空（排序降级）
+            data2 = _render(Path(tmp), outcomes, ScanState())
+            self.assertTrue(all(e["volume"] is None for e in data2["entries"]))
+
+    # T-D10 hero/trigger 标记：S 级共振 → hero+top_grade+max_score；
+    # 静态条目（无事件）恒 False/None
+    def test_t_d10_hero_trigger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = ScanState()
+            state.set("bn:STATIC", "1h", NOW_MS,
+                      [make_box(Direction.BULL, 90, 95, formed_at_index=0)], [])
+            data = _render(Path(tmp), [_sweep("xyz:GOLD"), _sweep("bn:XAU")], state)
+            gold = next(e for e in data["entries"] if e["symbol"] == "xyz:GOLD")
+            self.assertTrue(gold["hero"])
+            self.assertTrue(gold["trigger"])
+            self.assertEqual(gold["top_grade"], "S")
+            self.assertEqual(gold["max_score"], 90)
+            self.assertEqual(data["stats"]["hero_syms"], 2)
+            static = next(e for e in data["entries"] if e["symbol"] == "bn:STATIC")
+            self.assertFalse(static["hero"])
+            self.assertFalse(static["trigger"])
+            self.assertIsNone(static["max_score"])
+            self.assertIsNone(static["top_grade"])
+
+    # T-D11 冷却游标标签：rounds[tf].pushed 本地时间短标签（详情弹层"上次触发"）
+    def test_t_d11_rounds_pushed_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = _sweep("xyz:GOLD"), _sweep("bn:XAU")
+            # fixture 默认空 rounds → 补 1h 单元以便断言 pushed 标签
+            a.rounds = {"1h": IntervalResult("1h", NOW_MS, 100.05, [], [])}
+            b.rounds = {"1h": IntervalResult("1h", NOW_MS, 100.05, [], [])}
+            state = ScanState()
+            state.set("xyz:GOLD", "1h", NOW_MS, [], [],
+                      last_pushed_open=a.events[0].candle_open_time)
+            data = _render(Path(tmp), [a, b], state)
+            gold = next(e for e in data["entries"] if e["symbol"] == "xyz:GOLD")
+            self.assertIsNotNone(gold["rounds"]["1h"]["pushed"])
+            self.assertRegex(gold["rounds"]["1h"]["pushed"], r"^\d{2}-\d{2} \d{2}:\d{2}$")
+            xau = next(e for e in data["entries"] if e["symbol"] == "bn:XAU")
+            self.assertIsNone(xau["rounds"]["1h"]["pushed"])
 
 
 if __name__ == "__main__":

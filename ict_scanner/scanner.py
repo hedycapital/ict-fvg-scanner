@@ -354,8 +354,14 @@ def run_scan(catchup_hours: float | None = None) -> int:
 
     # 可视化仪表盘：全量标的/事件快照（含 TG 四重门槛滤除部分），浏览器固定标签页即看
     from .dashboard import render_dashboard  # 延迟导入避免循环依赖（同 send_scan_report 模式）
+    volumes: dict[str, float] = {}   # 24h 成交额（仪表盘排序列）；失败降级 → 量列留空
+    try:
+        volumes.update({n: v for n, v, _ in hl_client.get_dex_markets(config.hip3_dex)})
+        volumes.update({f"bn:{base}": v for base, _, v in bn_client.get_tradfi_markets()})
+    except (HyperliquidError, BinanceError) as exc:
+        print(f"[warn] 成交额拉取失败（仪表盘排序列降级）: {exc}")
     dash = render_dashboard(outcomes, state, config, pushed_refs,
-                            config.state_path.parent / "dashboard.html")
+                            config.state_path.parent / "dashboard.html", volumes)
     print(f"[scan] 仪表盘已生成: {dash}")
 
     return 0

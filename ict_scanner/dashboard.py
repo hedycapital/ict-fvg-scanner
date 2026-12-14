@@ -1,20 +1,28 @@
-"""可视化仪表盘 —— 每轮扫描生成自包含 dashboard.html（数据内嵌）。
+"""可视化仪表盘 v2 —— 每轮扫描生成自包含 dashboard.html（数据内嵌监控矩阵）。
 
 形态契约（KISS/YAGNI）：零依赖（纯标准库）、零常驻进程（静态文件覆盖更新）、
-浏览器固定标签页 JS 每 60s 自刷新即最新。展示全量标的与全部事件——含 TG
-四重门槛（S/A 级 · 顺日线 · SWEEP · 可入场）滤除的部分，每个可推送事件标注
-未推送主因，回答"为什么这条没推给我"。
+浏览器固定标签页 JS 每 60s location.reload() 自刷新即最新（file:// 禁 fetch，
+防闪烁走 localStorage 上轮快照 diff：变化卡片 1.2s 边框过渡 + 顶栏"本轮变动 N"）。
+展示全量标的与全部事件——含 TG 四重门槛（S/A 级 · 顺日线 · SWEEP · 可入场）
+滤除的部分，每个可推送事件标注未推送主因，回答"为什么这条没推给我"。
 
 数据契约：
   outcomes     本轮动态（事件/现价/日线/rounds；仅本轮有新 K 线的标的）
   state        全量静态（本轮未刷新标的的 boxes/pools 快照 + 冷却游标）
   pushed_refs  本轮实际推送行 [(symbol, tf, open_time)]（标注"已推送"）
+  volumes      24h 成交额 {symbol: usd}（排序用；缺省 None → 量列留空、量排序降级）
 
 评分与 TG 推送同源（ranking.score_event / grade / zone_status / is_stale）——
 仪表盘分数与推送门槛判定可互证。共振上下文构建与 notifier.build_report
 第 2 步同构（板块内新鲜 SWEEP → SectorContext）。
 
-页面为纯展示层（无交互写回），深色护眼；方向语义与推送一致：BULL=绿 / BEAR=红。
+v2 交互：顶栏倒计时+暂停自刷新；快捷筛选 chips + 关键词搜索；排序四模式
+（默认/成交额/信号优先/来源）；板块手风琴（有触发/S·A 的板块自动展开）；
+卡片三行极简（标的行 / 1h 行 / 4h 行，无数据行不渲染）；点击卡片弹详情
+（价位区间/共振得分/未推主因/上次触发时间/复制代号）。
+
+页面为纯展示层，深色护眼；方向语义与推送一致：BULL=绿 / BEAR=红。
+倒计时假设浏览器本地时区 == config.timezone（生成时间按本地解析）。
 """
 
 from __future__ import annotations
@@ -127,15 +135,43 @@ def _event_row(
     return row
 
 
+def _pushed_label(symbol: str, tf: str, state: ScanState, tz: ZoneInfo) -> str | None:
+    """该 (标的, 周期) 冷却游标 → 本地时间短标签；从未推送 → None。"""
+    t = state.get_pushed(symbol, tf)
+    return datetime.fromtimestamp(t / 1000, tz).strftime("%m-%d %H:%M") if t is not None else None
+
+
+def _rounds_view(rounds_items, symbol: str, state: ScanState, tz: ZoneInfo) -> dict:
+    """(周期 → IntervalResult) 或 (周期 → state 单元) → 统一 rounds 视图。
+
+    两种来源同构：动态 (tf, r) 带 last_open/boxes/pools；静态 (tf, unit) 三元组。
+    附冷却游标标签（详情弹层"上次触发"展示）。
+    """
+    view = {}
+    for tf, unit in rounds_items:
+        last_open, boxes, pools = (
+            (unit.last_open, unit.boxes, unit.pools)
+            if hasattr(unit, "last_open") else unit
+        )
+        view[tf] = {
+            "lo": last_open,
+            "boxes": [{"dir": b.direction.value, "lo": b.bottom, "hi": b.top} for b in boxes],
+            "pools": [p.bottom for p in pools],
+            "pushed": _pushed_label(symbol, tf, state, tz),
+        }
+    return view
+
+
 def _outcome_entry(o: SymbolOutcome, ctxs: dict[str, SectorContext], state: ScanState,
-                   now_ms: int, pushed_keys: set[tuple[str, str, int]], tz: ZoneInfo) -> dict:
-    """本轮动态标的 → 完整条目（事件评分 + 周期快照 + 冷却游标）。"""
+                   now_ms: int, pushed_keys: set[tuple[str, str, int]], tz: ZoneInfo,
+                   volumes: dict[str, float] | None) -> dict:
+    """本轮动态标的 → 完整条目（事件评分 + 周期快照 + hero/trigger 标记）。"""
     ctx = ctxs.get(sector_of(o.symbol))
     events = [
         _event_row(e, o, ctx, state, now_ms, pushed_keys, tz)
         for e in o.events
     ]
-    return {
+    entry = {
         "symbol": o.symbol,
         "sector": sector_of(o.symbol),
         "source": "BN" if is_binance(o.symbol) else "HL",
@@ -143,28 +179,23 @@ def _outcome_entry(o: SymbolOutcome, ctxs: dict[str, SectorContext], state: Scan
         "close": o.last_close,
         "trend": o.daily_trend.value if o.daily_trend else "",
         "ma20": o.ma20_dev_pct,
-        "rounds": {
-            tf: {"lo": r.last_open, "boxes": [
-                {"dir": b.direction.value, "lo": b.bottom, "hi": b.top} for b in r.boxes],
-                "pools": [p.bottom for p in r.pools]}
-            for tf, r in o.rounds.items()
-        },
+        "volume": volumes.get(o.symbol) if volumes else None,
+        "rounds": _rounds_view(o.rounds.items(), o.symbol, state, tz),
         "events": events,
     }
+    entry.update(_signal_flags(events))
+    return entry
 
 
-def _stale_entry(symbol: str, state: ScanState, tz: ZoneInfo) -> dict:
+def _stale_entry(symbol: str, state: ScanState, tz: ZoneInfo,
+                 volumes: dict[str, float] | None) -> dict:
     """本轮未刷新标的 → 静态条目（state 快照；无现价/事件，缺口距离留空）。"""
-    rounds = {}
+    rounds_items = []
     for tf in state.intervals_of(symbol):
         unit = state.get(symbol, tf)
-        if unit is None:
-            continue
-        last_open, boxes, pools = unit
-        rounds[tf] = {"lo": last_open, "boxes": [
-            {"dir": b.direction.value, "lo": b.bottom, "hi": b.top} for b in boxes],
-            "pools": [p.bottom for p in pools]}
-    return {
+        if unit is not None:
+            rounds_items.append((tf, unit))
+    entry = {
         "symbol": symbol,
         "sector": sector_of(symbol),
         "source": "BN" if is_binance(symbol) else "HL",
@@ -172,8 +203,28 @@ def _stale_entry(symbol: str, state: ScanState, tz: ZoneInfo) -> dict:
         "close": None,
         "trend": "",
         "ma20": None,
-        "rounds": rounds,
+        "volume": volumes.get(symbol) if volumes else None,
+        "rounds": _rounds_view(rounds_items, symbol, state, tz),
         "events": [],
+    }
+    entry.update(_signal_flags([]))
+    return entry
+
+
+def _signal_flags(events: list[dict]) -> dict:
+    """卡片级信号标记（数据层一次算好，JS 只渲染不重复判定）。
+
+    trigger：存在可推送事件（score 非 None）→ 触发筛选/板块展开依据。
+    hero：存在 S/A 级事件 → 色条/S·A 筛选/胶囊。
+    max_score/top_grade：最高分事件摘要（胶囊文本）。
+    """
+    scored = [e for e in events if e["grade"] in ("S", "A")]
+    top = max(scored, key=lambda e: e["score"]) if scored else None
+    return {
+        "trigger": any(e["score"] is not None for e in events),
+        "hero": bool(scored),
+        "max_score": top["score"] if top else None,
+        "top_grade": top["grade"] if top else None,
     }
 
 
@@ -192,7 +243,8 @@ def _next_scan_label(tz: ZoneInfo) -> str:
 
 
 def _collect(outcomes: list[SymbolOutcome], state: ScanState, config: AppConfig,
-             pushed_refs: list[tuple[str, str, int]]) -> dict:
+             pushed_refs: list[tuple[str, str, int]],
+             volumes: dict[str, float] | None = None) -> dict:
     """全部数据 → JSON 可序列化 dict（页面唯一数据源）。"""
     tz = ZoneInfo(config.timezone)
     now_ms = int(datetime.now(tz).timestamp() * 1000)
@@ -206,13 +258,13 @@ def _collect(outcomes: list[SymbolOutcome], state: ScanState, config: AppConfig,
     ctxs = _sector_ctxs([x for x in fresh_filtered if x[1]])
 
     entries = [
-        _outcome_entry(o, ctxs, state, now_ms, pushed_keys, tz)
+        _outcome_entry(o, ctxs, state, now_ms, pushed_keys, tz, volumes)
         for o in outcomes
     ]
     shown = {o.symbol for o in outcomes}
-    entries.extend(_stale_entry(s, state, tz) for s in state.symbols() if s not in shown)
+    entries.extend(_stale_entry(s, state, tz, volumes) for s in state.symbols() if s not in shown)
 
-    # 板块排序：SECTOR_ORDER 序；组内按 标的名 排（确定性）
+    # 板块排序：SECTOR_ORDER 序；组内按 标的名 排（确定性；量/信号排序由 JS 运行时切换）
     rank = {key: i for i, (key, _, _) in enumerate(SECTOR_ORDER)}
     entries.sort(key=lambda e: (rank.get(e["sector"], 99), e["symbol"]))
 
@@ -237,6 +289,8 @@ def _collect(outcomes: list[SymbolOutcome], state: ScanState, config: AppConfig,
             "pushable": sum(1 for e in ev_rows if e["score"] is not None),
             "s_or_a": sum(1 for e in ev_rows if e["grade"] in ("S", "A")),
             "pushed": len(pushed_refs),
+            "trigger_syms": sum(1 for e in entries if e["trigger"]),
+            "hero_syms": sum(1 for e in entries if e["hero"]),
         },
         "sectors": {"order": [k for k, _, _ in SECTOR_ORDER],
                     "labels": {k: v for k, v, _ in SECTOR_ORDER},
@@ -246,7 +300,7 @@ def _collect(outcomes: list[SymbolOutcome], state: ScanState, config: AppConfig,
     }
 
 
-# ── 页面模板（深色护眼；内嵌数据 + 渲染/筛选/自刷新 JS）──────────────────────
+# ── 页面模板（v2 监控矩阵：顶栏/筛选 chips/手风琴网格/三行卡片/详情弹层）──────
 
 _TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -255,122 +309,374 @@ _TEMPLATE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ICT 流动性雷达 · 全量仪表盘</title>
 <style>
-:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#c9d1d9;--dim:#8b949e;
---green:#3fb950;--red:#f85149;--blue:#58a6ff;--gold:#d29922}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
-font:14px/1.5 "Segoe UI",system-ui,sans-serif;padding:16px}
-h1{font-size:18px;margin:0 0 4px}.sub{color:var(--dim);font-size:12px;margin-bottom:12px}
-.badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:12px;margin:0 3px}
-.bS{background:#1a4d2e;color:var(--green)}.bA{background:#0c2d6b;color:var(--blue)}
-.bB{background:#2d333b;color:var(--dim)}.bX{background:#3d2e00;color:var(--gold)}
-.up{color:var(--green)}.dn{color:var(--red)}.dim{color:var(--dim)}
-.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:10px 0;
-padding:8px;background:var(--card);border:1px solid var(--line);border-radius:8px}
-select,button{background:var(--bg);color:var(--fg);border:1px solid var(--line);
-border-radius:6px;padding:4px 8px}label{font-size:13px;color:var(--dim)}
-.sect{margin:18px 0 8px;font-size:15px;font-weight:600}
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;
-padding:10px 12px;margin-bottom:8px}
-.head{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline}
-.head b{font-size:15px}.px{font-size:15px}
-.tf{margin:4px 0;font-size:13px}
-.gap{padding:1px 6px;border-radius:4px;background:#21262d;margin-right:6px}
-.evs{margin-top:4px;border-top:1px dashed var(--line);padding-top:4px}
-.ev{font-size:13px;margin:2px 0;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.why{color:var(--dim);font-size:12px}.why.ok{color:var(--green)}
-a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+:root{
+  --bg:#0B0E14;--card:#121722;--card2:#182030;
+  --line:rgba(255,255,255,.07);--fg:#E6EDF3;--dim:#6E7B8B;
+  --up:#3FB950;--dn:#F85149;--s:#F0883E;--a:#E5534B;
+  --gold:#E3B341;--pool:#39C5CF;--hl:#A371F7;--bn:#D29922;
+}
+html{background:var(--bg)}  /* reload 白闪消除 */
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:13px/1.45 "Segoe UI",system-ui,sans-serif;padding:12px 14px 24px}
 .num{font-variant-numeric:tabular-nums}
+button{background:var(--card2);color:var(--fg);border:1px solid var(--line);
+  border-radius:6px;padding:2px 8px;cursor:pointer;font-size:12px}
+button:hover{background:#1F2937}
+input,select{background:var(--card2);color:var(--fg);border:1px solid var(--line);
+  border-radius:6px;padding:3px 8px;font-size:12px}
+input:focus,select:focus{outline:1px solid var(--hl)}
+.dim{color:var(--dim)}.up{color:var(--up)}.dn{color:var(--dn)}
+
+/* ── 顶栏单行 ── */
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.brand{font-size:16px;font-weight:700;white-space:nowrap}
+.mode{font-size:11px;padding:1px 8px;border-radius:10px;margin-left:6px;vertical-align:2px}
+.mode.live{background:#12261E;color:var(--up);border:1px solid #1E4634}
+.mode.dry{background:#2B2410;color:var(--gold);border:1px solid #4D3F14}
+.kpis{display:flex;gap:6px;flex-wrap:wrap}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:6px;
+  padding:2px 9px;font-size:12px;white-space:nowrap}
+.kpi b{font-weight:600}
+.kpi.hot b{color:var(--s)}
+.chg{font-size:12px;color:var(--s);min-width:88px}
+.clock{display:flex;align-items:center;gap:8px;margin-left:auto}
+.cbar{width:110px;height:5px;background:var(--card2);border-radius:3px;overflow:hidden}
+.cbar i{display:block;height:100%;background:var(--hl);width:0%}
+#cd{font-size:12px;color:var(--dim);min-width:52px;text-align:right}
+
+/* ── 筛选栏 ── */
+.fl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.chip{background:var(--card);border:1px solid var(--line);border-radius:14px;
+  padding:2px 11px;font-size:12px;cursor:pointer;color:var(--dim)}
+.chip:hover{color:var(--fg)}
+.chip.on{background:#1C2536;color:var(--fg);border-color:var(--hl)}
+.fl input{width:150px}
+.fl .lb{color:var(--dim);font-size:12px}
+
+/* ── 板块手风琴 ── */
+details.sec{margin-bottom:10px;background:var(--card);border:1px solid var(--line);border-radius:8px}
+details.sec summary{cursor:pointer;padding:7px 12px;font-size:14px;font-weight:600;
+  list-style:none;display:flex;align-items:center;gap:8px}
+details.sec summary::-webkit-details-marker{display:none}
+details.sec summary::before{content:"▸";color:var(--dim);transition:transform .15s}
+details.sec[open] summary::before{transform:rotate(90deg)}
+details.sec summary .n{color:var(--dim);font-weight:400;font-size:12px}
+details.sec summary .tt{color:var(--s);font-weight:400;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:8px;padding:4px 12px 12px}
+
+/* ── 三行卡片 ── */
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;
+  padding:7px 10px;cursor:pointer;min-height:68px}
+.card:hover{background:var(--card2);border-color:rgba(255,255,255,.16)}
+.card.heroS{border-left:3px solid var(--s)}
+.card.heroA{border-left:3px solid var(--a)}
+@keyframes chg{0%{border-color:var(--s);box-shadow:0 0 0 1px rgba(240,136,62,.35)}
+  100%{border-color:var(--line)}}
+.card.chg{animation:chg 1.2s ease-out}
+.l1{display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden}
+.l1 b{font-size:14px}
+.src{font-size:10px;padding:0 5px;border-radius:4px;font-weight:600}
+.src.bn{background:rgba(210,153,34,.16);color:var(--bn)}
+.src.hl{background:rgba(163,113,247,.16);color:var(--hl)}
+.tr{font-size:11px;padding:0 5px;border-radius:4px}
+.tr.up{background:rgba(63,185,80,.12)}.tr.dn{background:rgba(248,81,73,.12)}
+.tr.na{background:rgba(110,123,139,.12);color:var(--dim)}  /* 缠绕弱化暗灰 */
+.px{font-size:13px;margin-left:auto}
+.vol{font-size:11px;color:var(--dim)}
+.st{font-size:10px;color:var(--dim);border:1px solid var(--line);border-radius:4px;padding:0 4px}
+.pill{font-size:11px;font-weight:700;padding:0 6px;border-radius:4px}
+.pill.ps{background:rgba(240,136,62,.18);color:var(--s)}
+.pill.pa{background:rgba(229,83,75,.18);color:var(--a)}
+.lr{display:flex;align-items:center;gap:5px;margin-top:4px;font-size:11px;
+  white-space:nowrap;overflow:hidden}
+.tfk{color:var(--dim);font-size:10px;min-width:16px}
+.tag{padding:0 5px;border-radius:4px;font-size:10.5px}
+.tag.fvg{border:1px solid rgba(227,179,65,.35);color:var(--gold)}
+.tag.fvg.up{border-color:rgba(63,185,80,.4);color:var(--up)}
+.tag.fvg.dn{border-color:rgba(248,81,73,.4);color:var(--dn)}
+.tag.pool{background:rgba(57,197,207,.13);color:var(--pool)}
+.pt{font-size:10px}
+
+/* ── 详情弹层 ── */
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;
+  align-items:flex-start;justify-content:center;padding:8vh 16px;z-index:9}
+.modal.hidden{display:none}
+.mb{background:var(--card);border:1px solid rgba(255,255,255,.14);border-radius:10px;
+  max-width:720px;width:100%;max-height:80vh;overflow:auto;padding:14px 16px}
+.mh{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.mh b{font-size:17px}
+.mh .tr{font-size:12px}
+.mh .sp{margin-left:auto;display:flex;gap:6px}
+table.ev{width:100%;border-collapse:collapse;margin:8px 0;font-size:12px}
+table.ev th{text-align:left;color:var(--dim);font-weight:400;padding:3px 6px;
+  border-bottom:1px solid var(--line);white-space:nowrap}
+table.ev td{padding:3px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+a{color:var(--hl);text-decoration:none}a:hover{text-decoration:underline}
 </style>
 </head>
 <body>
-<h1>📡 ICT 流动性雷达 · 全量仪表盘</h1>
-<div class="sub" id="meta"></div>
-<div class="bar" id="filters"></div>
-<div id="app"></div>
+<header>
+  <div class="brand">📡 ICT 流动性雷达<span id="mode" class="mode"></span></div>
+  <div class="kpis" id="kpis"></div>
+  <div class="chg num" id="chg"></div>
+  <div class="clock">
+    <div class="cbar"><i id="pbar"></i></div>
+    <span id="cd" class="num"></span>
+    <button id="rf" title="立即刷新">⟳</button>
+    <button id="pz" title="暂停/恢复自动刷新">⏸</button>
+  </div>
+</header>
+<div class="fl" id="fl"></div>
+<main id="app"></main>
+<div id="modal" class="modal hidden"><div class="mb" id="mb"></div></div>
 <script>
 const DATA = __DATA__;
 const REFRESH_S = __REFRESH_S__;   // 自刷新秒数（Python 侧注入，勿硬编码）
+const LS_PREV = "ict_dash_prev";   // 上轮快照签名（防闪烁 diff 源）
 const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-const dirTag = d => d === "BULL" ? '<span class="up">🟢涨</span>' : '<span class="dn">🔴跌</span>';
-const gradeBadge = g => g ? `<span class="badge b${g}">${g}</span>` : '<span class="badge bB">后台</span>';
-let F = {sector:"all", grade:"all", type:"all", hero:false};
-
-function fmtN(v){return v==null?"—":(Math.round(v*100)/100).toString();}
-
-function distTxt(e, close){
-  if(close==null || e.lo==null) return "";
-  const lo=+e.lo, hi=+e.hi, p=+close;
-  const span = `[${fmtN(lo)}~${fmtN(hi)}]`;
-  if(p>=lo && p<=hi) return `<span class="gap">${dirTag(e.dir)} ${span} 区间内</span>`;
-  if(p<lo) return `<span class="gap">${dirTag(e.dir)} ${span} 上方 ${( (lo-p)/lo*100).toFixed(1)}%</span>`;
-  return `<span class="gap">${dirTag(e.dir)} ${span} 下方 ${( (p-hi)/hi*100).toFixed(1)}%</span>`;
+const fmtN = v => v==null ? "—" : (Math.round(v*100)/100).toString();
+function fmtV(v){
+  if(v==null) return "";
+  if(v>=1e9) return (v/1e9).toFixed(1)+"B";
+  if(v>=1e6) return (v/1e6).toFixed(1)+"M";
+  if(v>=1e3) return (v/1e3).toFixed(0)+"K";
+  return String(Math.round(v));
 }
+const rank = k => DATA.sectors.order.indexOf(k) < 0 ? 99 : DATA.sectors.order.indexOf(k);
 
-function render(){
-  const d = DATA;
-  document.getElementById("meta").innerHTML =
-    `生成 ${esc(d.generated)}（${esc(d.tz)}）· ${esc(d.mode)} · ` +
-    `标的 ${d.universe.total}（HL ${d.universe.hl} / BN ${d.universe.bn}，本轮刷新 ${d.universe.fresh}）· ` +
-    `事件 ${d.stats.events}（可推 ${d.stats.pushable} / S·A 级 ${d.stats.s_or_a} / 已推 ${d.stats.pushed}）· ` +
-    `下轮扫描约 ${esc(d.next_scan)} · ${REFRESH_S}s 自动刷新`;
+/* ── 筛选/排序状态（reload 后重置默认；file:// 无 fetch，一切以本轮快照为准）── */
+let SRC = "all", ACT = "all", Q = "", SORT = "def";
 
-  const sectors = ["all", ...d.sectors.order.filter(k=>d.sectors.counts[k])];
-  document.getElementById("filters").innerHTML =
-    `板块 <select id="fSector">${sectors.map(k=>
-      `<option value="${k}" ${F.sector===k?"selected":""}>${k==="all"?"全部":esc(d.sectors.labels[k]||k)+" ("+(d.sectors.counts[k]||0)+")"}</option>`).join("")}</select>` +
-    ` 级别 <select id="fGrade">${["all","S","A","B"].map(g=>
-      `<option value="${g}" ${F.grade===g?"selected":""}>${g==="all"?"全部":g+" 级"}</option>`).join("")}</select>` +
-    ` 类型 <select id="fType">${["all","SWEEP","MITIGATION"].map(t=>
-      `<option value="${t}" ${F.type===t?"selected":""}>${t==="all"?"全部":t==="SWEEP"?"扫荡":"回补"}</option>`).join("")}</select>` +
-    ` <label><input type="checkbox" id="fHero" ${F.hero?"checked":""}> 只看 S/A 级事件</label>`;
-  for (const [id,key] of [["fSector","sector"],["fGrade","grade"],["fType","type"]])
-    document.getElementById(id).onchange = e => {F[key]=e.target.value; render();};
-  document.getElementById("fHero").onchange = e => {F.hero=e.target.checked; render();};
-
-  let html = "";
-  for (const key of d.sectors.order){
-    const list = d.entries.filter(en => en.sector===key
-      && (F.sector==="all" || F.sector===key));
-    if(!list.length) continue;
-    html += `<div class="sect">${esc(d.sectors.labels[key]||key)} · ${list.length}</div>`;
-    for (const en of list){
-      const evs = en.events.filter(e =>
-        (F.grade==="all" || e.grade===F.grade)
-        && (F.type==="all" || e.type===F.type)
-        && (!F.hero || (e.grade==="S"||e.grade==="A")));
-      const showEvs = evs.length || !F.grade && !F.type && !F.hero;
-      const gaps = Object.entries(en.rounds).map(([tf,r])=>{
-        const g = r.boxes.map(b=>distTxt(b, en.close)).join(" ");
-        const p = r.pools.length?` <span class="dim">池×${r.pools.length}</span>`:"";
-        return `<div class="tf">🕐${esc(tf)}: ${g||'<span class="dim">无活跃缺口</span>'}${p}</div>`;
-      }).join("");
-      const trend = en.trend ? (en.trend==="BULL"
-        ? '<span class="up">✅多头排列</span>' : '<span class="dn">✅空头排列</span>')
-        : '<span class="dim">缠绕/未知</span>';
-      const dev = en.ma20==null ? "" :
-        ` <span class="dim">MA20 ${en.ma20>0?"+":""}${en.ma20.toFixed(2)}%</span>`;
-      const evHtml = evs.length ? `<div class="evs">${evs.map(e=>{
-        const whyOk = e.why==="已推送"||e.why==="✓待推";
-        return `<div class="ev">${gradeBadge(e.grade)} ` +
-          `${e.dir==="BULL"?'<span class="up">🟢</span>':'<span class="dn">🔴</span>'} ` +
-          `${e.type==="SWEEP"?"扫荡":"回补"} · 🕐${esc(e.tf||"?")} · ` +
-          `${e.score!=null?e.score+"分 · ":""}${esc(e.zone||"")} · ${esc(e.t)}` +
-          `${e.ma?' · <span class="dim">⚡均线簇</span>':''}` +
-          ` <span class="why${whyOk?" ok":""}">[${esc(e.why)}]</span></div>`;
-      }).join("")}</div>` : (showEvs ? '<div class="evs dim">本轮无事件</div>' : "");
-      const src = en.source==="BN" ?
-        `<a href="https://www.binance.com/en/futures/${esc(en.symbol.slice(3))}USDT" target="_blank">${esc(en.symbol)} <span class="badge bX">BN</span></a>` :
-        `<a href="https://app.hyperliquid.xyz/trade/${esc(en.symbol)}" target="_blank">${esc(en.symbol)} <span class="badge bX">HL</span></a>`;
-      html += `<div class="card"><div class="head">${src} ` +
-        `<span class="px num">${fmtN(en.close)}</span> ${trend}${dev}` +
-        `${en.fresh?"":' <span class="dim">·本轮未刷新</span>'}</div>` +
-        `<div>${gaps}</div>${evHtml}</div>`;
-    }
+/* ── 防闪烁：与 localStorage 上轮签名 diff → 变化卡片 flash + 顶栏计数 ── */
+const sigOf = en => en.symbol+"|"+en.fresh+"|"+en.close+"|"+
+  en.events.map(e=>e.why+(e.score==null?"":e.score)).join(",");
+function diffPrev(list){
+  let prev = null;
+  try{ prev = JSON.parse(localStorage.getItem(LS_PREV) || "null"); }catch(e){ prev = null; }
+  if(!prev){ savePrev(list); return 0; }   // 首次打开不闪（避免全量误报）
+  let n = 0;
+  for(const en of list){
+    const s = sigOf(en);
+    if(prev[en.symbol] !== s){ en._chg = true; n++; }
   }
-  document.getElementById("app").innerHTML = html || '<div class="dim">无匹配条目</div>';
+  savePrev(list);
+  return n;
 }
+function savePrev(list){
+  const m = {};
+  for(const en of list) m[en.symbol] = sigOf(en);
+  try{ localStorage.setItem(LS_PREV, JSON.stringify(m)); }catch(e){ /* 隐私模式等：静默降级 */ }
+}
+
+/* ── 卡片构件 ── */
+const trTag = en => en.trend==="BULL" ? '<span class="tr up">多</span>'
+  : en.trend==="BEAR" ? '<span class="tr dn">空</span>' : '<span class="tr na">缠</span>';
+function boxTag(b){
+  const cls = b.dir==="BULL" ? "up" : "dn";
+  const ar  = b.dir==="BULL" ? "▲" : "▼";
+  return `<span class="tag fvg ${cls}">${ar}[${fmtN(b.lo)}~${fmtN(b.hi)}]</span>`;
+}
+function tfLine(en, tf){
+  const r = en.rounds[tf];
+  if(!r) return "";   // 该周期无数据 → 整行不渲染（降噪）
+  const tags = r.boxes.map(boxTag).join("")
+    + (r.pools.length ? `<span class="tag pool">池×${r.pools.length}</span>` : "");
+  const pushed = r.pushed ? ` <span class="dim pt num">推 ${esc(r.pushed)}</span>` : "";
+  return `<div class="lr"><span class="tfk">${esc(tf)}</span>${tags ||
+    '<span class="dim">无缺口</span>'}${pushed}</div>`;
+}
+function card(en){
+  const heroCls = en.top_grade==="S" ? "heroS" : en.top_grade==="A" ? "heroA" : "";
+  const pill = en.hero ? `<span class="pill ${en.top_grade==="S"?"ps":"pa"} num">` +
+    `${en.top_grade} ${en.max_score}</span>` : "";
+  const vol = en.volume!=null ? `<span class="vol num">${fmtV(en.volume)}</span>` : "";
+  const px = en.close!=null ? `<span class="px num">${fmtN(en.close)}</span>` :
+    '<span class="px dim">—</span>';
+  const st = en.fresh ? "" : '<span class="st">静</span>';
+  return `<div class="card ${heroCls}${en._chg?" chg":""}" onclick="show('${esc(en.symbol)}')">` +
+    `<div class="l1"><b>${esc(en.symbol)}</b>` +
+    `<span class="src ${en.source==="BN"?"bn":"hl"}">${en.source}</span>` +
+    trTag(en) + st + px + vol + pill + `</div>` +
+    tfLine(en, "1h") + tfLine(en, "4h") + `</div>`;
+}
+
+/* ── 排序四模式 ── */
+const bySym = (a,b) => a.symbol.localeCompare(b.symbol);
+function sortEntries(list){
+  if(SORT==="vol") return [...list].sort((a,b) =>
+    rank(a.sector)-rank(b.sector) || (b.volume||0)-(a.volume||0) || bySym(a,b));
+  if(SORT==="sig"){
+    const tri = {};
+    list.forEach(e => tri[e.sector]=(tri[e.sector]||0)+(e.trigger?1:0));
+    return [...list].sort((a,b) =>
+      (tri[b.sector]||0)-(tri[a.sector]||0) || rank(a.sector)-rank(b.sector) ||
+      (b.hero?1:0)-(a.hero?1:0) || (b.max_score||0)-(a.max_score||0) || (b.volume||0)-(a.volume||0));
+  }
+  if(SORT==="src") return [...list].sort((a,b) =>
+    rank(a.sector)-rank(b.sector) || (a.source==="HL"?0:1)-(b.source==="HL"?0:1) || bySym(a,b));
+  return list;   // def：数据层已按 板块序+名 排好
+}
+
+/* ── 筛选 ── */
+const pass = en => (SRC==="all"||en.source===SRC)
+  && (ACT==="all" || (ACT==="trig"&&en.trigger) || (ACT==="sa"&&en.hero))
+  && (!Q || en.symbol.toLowerCase().includes(Q));
+
+/* ── 主渲染 ── */
+function render(){
+  document.getElementById("mode").textContent = DATA.mode;
+  document.getElementById("mode").className = "mode " + (DATA.mode==="LIVE"?"live":"dry");
+  document.getElementById("kpis").innerHTML =
+    `<span class="kpi num">标的 <b>${DATA.universe.total}</b></span>` +
+    `<span class="kpi num hot">⚡触发 <b>${DATA.stats.trigger_syms}</b></span>` +
+    `<span class="kpi num hot">🔥S·A <b>${DATA.stats.hero_syms}</b></span>` +
+    `<span class="kpi num">事件 <b>${DATA.stats.events}</b></span>` +
+    `<span class="kpi num">已推 <b>${DATA.stats.pushed}</b></span>`;
+
+  const changed = diffPrev(DATA.entries);
+  document.getElementById("chg").textContent = changed ? `本轮变动 ${changed} 项` : "";
+
+  // 筛选栏（chips + 搜索 + 排序）
+  const chip = (k,label,on) => `<span class="chip${on?" on":""}" onclick="setF('${k}')">${label}</span>`;
+  document.getElementById("fl").innerHTML =
+    chip("all","全部",SRC==="all"&&ACT==="all") +
+    chip("trig","⚡ 仅触发",ACT==="trig") +
+    chip("sa","🔥 仅S·A",ACT==="sa") +
+    chip("hl","HL",SRC==="hl") + chip("bn","BN",SRC==="bn") +
+    `<input id="q" placeholder="搜索标的…" value="${esc(Q)}">` +
+    `<span class="lb">排序</span><select id="so">` +
+    [["def","默认"],["vol","成交额"],["sig","信号优先"],["src","来源"]].map(([v,t]) =>
+      `<option value="${v}" ${SORT===v?"selected":""}>${t}</option>`).join("") +
+    `</select><span class="lb num">${DATA.universe.fresh}/${DATA.universe.total} 本轮刷新</span>`;
+  document.getElementById("q").oninput = e => { Q = e.target.value.trim().toLowerCase(); renderApp(); };
+  document.getElementById("so").onchange = e => { SORT = e.target.value; renderApp(); };
+
+  renderApp();
+}
+function setF(k){
+  if(k==="all"){ SRC="all"; ACT="all"; }
+  else if(k==="trig"){ ACT = ACT==="trig" ? "all" : "trig"; }
+  else if(k==="sa"){ ACT = ACT==="sa" ? "all" : "sa"; }
+  else if(k==="hl"){ SRC = SRC==="hl" ? "all" : "hl"; }
+  else if(k==="bn"){ SRC = SRC==="bn" ? "all" : "bn"; }
+  render();
+}
+function renderApp(){
+  const list = DATA.entries.filter(pass);
+  let html = "";
+  let keys = DATA.sectors.order.filter(k => DATA.sectors.counts[k]);
+  if(SORT==="sig"){   // 信号优先：板块按触发数降序重排
+    const tri = {};
+    list.forEach(e => tri[e.sector]=(tri[e.sector]||0)+(e.trigger?1:0));
+    keys = [...keys].sort((a,b) => (tri[b]||0)-(tri[a]||0));
+  }
+  for(const key of keys){
+    const items = sortEntries(list.filter(en => en.sector===key));
+    if(!items.length) continue;
+    const tt = items.filter(e=>e.trigger).length;
+    const open = items.some(e => e.hero || e.trigger) ? " open" : "";  // 有信号板块默认展开
+    html += `<details class="sec"${open}><summary>` +
+      `${esc(DATA.sectors.labels[key]||key)} <span class="n">· ${items.length}</span>` +
+      (tt ? `<span class="tt">⚡${tt}</span>` : "") + `</summary>` +
+      `<div class="grid">${items.map(card).join("")}</div></details>`;
+  }
+  document.getElementById("app").innerHTML =
+    html || '<div class="dim" style="padding:30px;text-align:center">无匹配条目</div>';
+}
+
+/* ── 详情弹层 ── */
+function copyTxt(t){
+  if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(t); return; }
+  const x = document.createElement("textarea"); x.value = t;
+  document.body.appendChild(x); x.select();
+  try{ document.execCommand("copy"); }catch(e){}
+  x.remove();
+}
+function show(sym){
+  const en = DATA.entries.find(e => e.symbol===sym);
+  if(!en) return;
+  const close = en.close;
+  const dist = (lo,hi) => {
+    if(close==null) return '<span class="dim">—</span>';
+    const p = +close;
+    if(p>=lo && p<=hi) return '<span class="up">区间内</span>';
+    if(p<lo) return `<span class="num">上方 ${((lo-p)/lo*100).toFixed(1)}%</span>`;
+    return `<span class="num">下方 ${((p-hi)/hi*100).toFixed(1)}%</span>`;
+  };
+  const evRows = en.events.length ? en.events.map(e =>
+    `<tr><td>${e.grade?`<b class="${e.grade==="S"||e.grade==="A"?"":"dim"}" `+
+      `style="color:${e.grade==="S"?"var(--s)":e.grade==="A"?"var(--a)":"var(--dim)"}">${e.grade}</b>`:
+      '<span class="dim">后台</span>'}</td>` +
+    `<td class="${e.dir==="BULL"?"up":"dn"}">${e.dir==="BULL"?"▲涨":"▼跌"}</td>` +
+    `<td>${e.type==="SWEEP"?"扫荡":e.type==="MITIGATION"?"回补":"形成"}</td>` +
+    `<td class="num">${esc(e.tf||"?")}</td>` +
+    `<td class="num">[${fmtN(e.lo)}~${fmtN(e.hi)}]</td>` +
+    `<td>${dist(+e.lo,+e.hi)}</td>` +
+    `<td class="num">${e.score!=null?e.score:"—"}</td>` +
+    `<td class="dim">${esc(e.zone||"")}</td>` +
+    `<td>${esc(e.why)}</td><td class="dim num">${esc(e.t)}</td>` +
+    `<td>${e.ma?'<span class="dim">⚡</span>':""}</td></tr>`).join("")
+    : '<tr><td colspan="11" class="dim">本轮无事件</td></tr>';
+  const roundRows = Object.entries(en.rounds).map(([tf,r]) =>
+    `<div class="lr"><span class="tfk">${esc(tf)}</span>` +
+    (r.boxes.map(boxTag).join("") || '<span class="dim">无缺口</span>') +
+    (r.pools.length?`<span class="tag pool">池×${r.pools.length}</span>`:"") +
+    `<span class="dim pt num" style="margin-left:auto">上次触发 ${esc(r.pushed||"—")}</span></div>`).join("");
+  const link = en.source==="BN"
+    ? `https://www.binance.com/en/futures/${esc(sym.slice(3))}USDT`
+    : `https://app.hyperliquid.xyz/trade/${esc(sym)}`;
+  document.getElementById("mb").innerHTML =
+    `<div class="mh"><b>${esc(sym)}</b>` +
+    `<span class="src ${en.source==="BN"?"bn":"hl"}">${en.source}</span>` +
+    `<span class="kpi">${esc(DATA.sectors.labels[en.sector]||en.sector)}</span>` +
+    trTag(en) +
+    `<span class="px num" style="font-size:15px">${fmtN(close)}</span>` +
+    (en.volume!=null?`<span class="vol num">24h ${fmtV(en.volume)}</span>`:"") +
+    (en.ma20!=null?`<span class="dim num">MA20 ${en.ma20>0?"+":""}${en.ma20.toFixed(2)}%</span>`:"") +
+    `<span class="sp"><a href="${link}" target="_blank">交易页 ↗</a>` +
+    `<button onclick="copyTxt('${esc(sym)}')">复制代号</button>` +
+    `<button onclick="hide()">✕</button></span></div>` +
+    `<table class="ev"><tr><th>级</th><th>向</th><th>类型</th><th>周期</th><th>缺口区间</th>` +
+    `<th>现距</th><th>得分</th><th>位置</th><th>未推主因</th><th>时间</th><th>簇</th></tr>${evRows}</table>` +
+    roundRows + (en.fresh?"":'<div class="dim" style="margin-top:8px">本轮未刷新（静态快照）</div>');
+  document.getElementById("modal").classList.remove("hidden");
+}
+function hide(){ document.getElementById("modal").classList.add("hidden"); }
+document.getElementById("modal").addEventListener("click", e => {
+  if(e.target === e.currentTarget) hide();
+});
+
+/* ── 倒计时 + 进度条（扫描周期 30min；next_scan 过期则顺延一轮防负值）── */
+const SCAN_MS = 30*60*1000;
+function target(){
+  const [h,m] = DATA.next_scan.split(":").map(Number);
+  const t = new Date(); t.setHours(h,m,0,0);
+  if(t.getTime() < Date.now()) t.setTime(t.getTime()+SCAN_MS);
+  return t;
+}
+const TARGET = target();
+function tick(){
+  const ms = TARGET.getTime() - Date.now();
+  if(ms <= 0){ document.getElementById("cd").textContent = "扫描中…";
+    document.getElementById("pbar").style.width = "100%"; return; }
+  const mm = String(Math.floor(ms/60000)).padStart(2,"0");
+  const ss = String(Math.floor(ms%60000/1000)).padStart(2,"0");
+  document.getElementById("cd").textContent = mm+":"+ss;
+  const pct = Math.max(0, Math.min(1, 1 - ms/SCAN_MS));
+  document.getElementById("pbar").style.width = (pct*100).toFixed(1)+"%";
+}
+setInterval(tick, 1000); tick();
+
+/* ── 刷新控制 ── */
+let timer = setInterval(() => location.reload(), REFRESH_S*1000);
+document.getElementById("rf").onclick = () => location.reload();
+document.getElementById("pz").onclick = function(){
+  if(timer){ clearInterval(timer); timer = null; this.textContent = "▶"; this.title = "恢复自动刷新"; }
+  else{ timer = setInterval(() => location.reload(), REFRESH_S*1000); this.textContent = "⏸"; this.title = "暂停自动刷新"; }
+};
+
 render();
-setInterval(()=>location.reload(), REFRESH_S*1000);
 </script>
 </body>
 </html>
@@ -378,9 +684,10 @@ setInterval(()=>location.reload(), REFRESH_S*1000);
 
 
 def render_dashboard(outcomes: list[SymbolOutcome], state: ScanState, config: AppConfig,
-                     pushed_refs: list[tuple[str, str, int]], path: Path) -> Path:
+                     pushed_refs: list[tuple[str, str, int]], path: Path,
+                     volumes: dict[str, float] | None = None) -> Path:
     """生成自包含仪表盘 HTML（覆盖写）。返回写入路径。"""
-    data = _collect(outcomes, state, config, pushed_refs)
+    data = _collect(outcomes, state, config, pushed_refs, volumes)
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     html = (_TEMPLATE
             .replace("__DATA__", payload)
