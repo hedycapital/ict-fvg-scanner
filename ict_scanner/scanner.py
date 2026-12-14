@@ -352,4 +352,10 @@ def run_scan(catchup_hours: float | None = None) -> int:
     else:
         print("[scan] DRY_RUN: 未推送、未落盘")
 
+    # 可视化仪表盘：全量标的/事件快照（含 TG 四重门槛滤除部分），浏览器固定标签页即看
+    from .dashboard import render_dashboard  # 延迟导入避免循环依赖（同 send_scan_report 模式）
+    dash = render_dashboard(outcomes, state, config, pushed_refs,
+                            config.state_path.parent / "dashboard.html")
+    print(f"[scan] 仪表盘已生成: {dash}")
+
     return 0

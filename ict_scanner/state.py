@@ -123,6 +123,15 @@ class ScanState:
             unit["last_pushed_open_utc"] = pushed
         entry["intervals"][interval] = unit
 
+    def symbols(self) -> list[str]:
+        """全部标的键（仪表盘全量展示等只读遍历用）。"""
+        return list(self._data)
+
+    def intervals_of(self, symbol: str) -> list[str]:
+        """该标的已记录的周期列表；无记录 → []。"""
+        entry = self._data.get(symbol)
+        return list(entry.get("intervals", {})) if entry else []
+
     @property
     def symbol_count(self) -> int:
         """标的数（推送统计口径：与宇宙标的对齐）。"""

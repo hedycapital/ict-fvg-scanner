@@ -5,6 +5,7 @@ __pycache__/
 
 # 运行时产物
 state.json
+dashboard.html
 *.tmp
 logs/
 scan.old.log
