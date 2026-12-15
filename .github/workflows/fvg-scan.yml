@@ -1,25 +1,23 @@
 name: ICT Liquidity Scan
 
-# ── 调度（2026-12-15 起：昼夜分工恢复——CI 白班 08:04–20:54，本机夜班 21:05–08:00）──
-# 已知风险（v1 实测）：GitHub schedule 高负载丢弃 + 新 cron 注册延迟到整点——
-# 12-15 首推 4 槽/小时版本连续 4 槽未触发。对冲：每 10 分钟一槽（6 槽/小时），
-# 分钟偏移避开 :00/:05/:30/:35 高峰；丢弃是时段性的，整小时 6 槽全丢概率极低。
-# 成本可控：repo public → Actions 免费无限分钟；空轮热启动 probe 仅 ~20s。
-# 重复触发无害：热启动 probe 无新 K 线 → 空轮不推送；同周期冷却窗（interval×2）
-# 内已推事件标注"冷却中"。
-# 本机夜班窗口见 register_task.ps1（Daily 21:05 + 30min repetition → 次日 08:00）；
-# 交接缝隙的边界事件按"宁重勿漏"权衡可能重推一次（--catchup-hours 1 钳制）。
-# workflow_dispatch 保留作任意时段手动诊断（dry_run 可选）。
+# ── 调度（2026-12-15 v3：CI schedule 退役，仅保留手动诊断）──
+# GitHub schedule 两次实证不可用：
+#   v1（84 runs）：高负载时段性丢弃，实测 ~1 次成功/天，时间完全随机；
+#   v2（双保险 cron 4,14,24,34,44,54）：push 后 4 个槽位连续零触发——新 cron
+#   需等 UTC 整点挂载 + 高负载丢弃依旧，密化 cron 无解。
+# 最终方案：本机 24/7 间歇唤醒接管（register_task.ps1，每 30min :05/:35 槽位
+# WakeToRun 唤醒扫描 ~2min 后回睡），推送 state 单一真相源=本机 state.json。
+# CI 真跑会与本机 state 分叉 → 冷却游标不互通 → 重复推送。故删除 schedule，
+# workflow_dispatch 仅作链路诊断：勾 dry_run=true 安全跑（不推送不落盘）；
+# 不勾 dry_run 的真跑仅用于 CI 独立部署场景（届时应停用本机任务）。
 # ──────────────────────────────────────────────────────────────────────────────────
 on:
-  schedule:
-    - cron: "4,14,24,34,44,54 0-12 * * *"   # UTC 00:04–12:54 = 北京 08:04–20:54
   workflow_dispatch:
     inputs:
       dry_run:
         description: "DRY_RUN：只扫描打印，不推送、不落盘"
         required: false
-        default: "false"
+        default: "true"
         type: boolean
 
 # 串行排队：防 cache 并发读写竞争（cancel-in-progress=false 保住每轮数据）

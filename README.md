@@ -246,36 +246,33 @@ python -m unittest discover tests -v
 - v2 监控矩阵：三行降噪卡片（来源徽章 BN 琥珀 / HL 青紫、S/A 左色条）、板块
   手风琴（有信号默认展开）、筛选 chips + 搜索、排序（默认/成交额/信号优先/来源）、
   点击卡片弹详情（全事件表/上次触发/复制代号）
-- **断档警示**：本机责任窗口（21:05–08:05）内 >40min 未成功扫描 → 顶栏红色
-  警示（上次成功时点 + 分钟数）；白班窗口显示 CI 接管中性提示（不误报）
+- **断档警示**：>40min 未成功扫描 → 顶栏红色警示（上次成功时点 + 分钟数，
+  全天生效——v3 起本机为唯一推送源，无窗口交接）
 - 防闪烁：localStorage 上轮快照 diff → 变化卡片 1.2s 边框过渡 + "本轮变动 N 项"
 - 头部统计：universe（HL/BN 分布）、触发/S·A 标的数、下轮扫描倒计时 + 进度条、
   暂停/立即刷新控制
 
-## 生产部署：昼夜分工 v2——本机夜班 + CI 双保险白班（2026-12-15 起 ✅）
+## 生产部署：本机 24/7 间歇唤醒（v3，2026-12-15 起 ✅）
 
-> **调度沿革**：昼夜分工 v1（CI 白班 + 本地夜班，2026-12-04~12-14）实测失败——
-> GitHub schedule 每天仅 ~1 次成功触发（84 runs 可查），白班长期扫描真空 →
-> 12-14 改本地 24/7 接管。12-15 起恢复分工（v2）：白班改**双保险 cron**
-> （主槽 :05/:35 + 兜底槽 :12/:42，任一成功即推送），夜间仍由本机负责，
-> 白天本机自动睡眠省电。
+> **调度沿革**：v1 昼夜分工（CI 白班 + 本地夜班，2026-12-04~12-14）实测
+> GitHub schedule 每天仅 ~1 次成功触发（84 runs 可查）；v2 双保险 cron
+> （每 10 分钟 6 槽）push 后 4 个槽位连续零触发——新 cron 注册延迟到 UTC
+> 整点挂载 + 高负载丢弃依旧，密化无解。两次实证后 v3 起彻底放弃 schedule，
+> 本机 24/7 间歇唤醒为**唯一推送源**（state 单一真相源，零重复推送）。
 
 | 北京时间 | 责任方 | 机制 |
 |---|---|---|
-| 08:05–20:42 | GitHub Actions | 双保险 schedule：`5,35 0-12`（主）+ `12,42 0-12`（兜底，UTC cron） |
-| 21:05–次日 07:35 | 本机 `ICT-FVG-Scan` | Daily 21:05 + 30min repetition（窗口至次日 08:00）+ 窗口内重注册救援 Once |
-| 21:00 | `ICT-KeepAwake` | WakeToRun 唤醒 + `SetThreadExecutionState` 保活 11h10m（至 08:10 兜底过期） |
-| 08:00 | `ICT-Sleep` | 用户闲置 ≥10min → 停保活 + 睡眠（移交 CI；用户活跃则跳过） |
+| 全天 :05/:35（每 30min） | 本机 `ICT-FVG-Scan` | 单 Once 触发器 + 30min 无限重复 + WakeToRun（白天睡眠中唤醒 ~2min 扫描后回睡）+ StartWhenAvailable（睡眠错过补跑，`--catchup-hours 1` 钳制防积压轰炸） |
+| 21:00–08:10 | `ICT-KeepAwake` | WakeToRun 唤醒 + `SetThreadExecutionState` 保活 11h10m（夜班连续跑，兜底过期后自然回睡） |
+| 08:00 | `ICT-Sleep` | 用户闲置 ≥10min → 停保活 + 睡眠（进入白天间歇唤醒模式；用户活跃则跳过） |
+| GitHub Actions | 退役 | schedule 已删，仅 `workflow_dispatch` 手动诊断（默认 `dry_run=true` 安全跑） |
 
-- **双保险重复触发无害**：热启动 probe 无新 K 线 → 空轮不推送；同周期冷却窗
-  （interval×2）内已推事件标"冷却中"。兜底槽仅在主槽被 GitHub 丢弃时承担推送。
-- **交接缝隙**（20:35→21:05 / 07:35→08:05）按"宁重勿漏"权衡：边界事件可能重推一次
-  （两侧 state 独立，`--catchup-hours 1` 钳制把重复窗口压到 ≤1h）。
-- **断档自愈**：夜班窗口内重注册会吞掉当晚剩余轮次 → `register_task.ps1`
-  自动追加 Once 救援触发器锚定剩余 :05/:35 槽，窗口结束自然过期。
+- **重复触发无害**：热启动 probe 无新 K 线 → 空轮不推送；同周期冷却窗
+  （interval×2）内已推事件标"冷却中"。
+- **StartBoundary 对齐下一 ：05/:35**：任意时刻重注册天然无断档（无需救援触发器，
+  v2 的窗口救援逻辑随昼夜分工一并退役）。
 - **dashboard 断档警示**：`dashboard.html` 仅在扫描成功后覆盖写 →
-  `generated` 即最近成功扫描时间；本机责任窗口（21:05–08:05）内 >40min
-  未更新 → 顶栏红色警示；白班窗口显示中性提示（CI 接管，不误报）。
+  `generated` 即最近成功扫描时间；>40min 未更新 → 顶栏红色警示（全天生效）。
 
 ### 游标衔接（--catchup-hours 1）
 
@@ -284,9 +281,9 @@ python -m unittest discover tests -v
 
 ```powershell
 # 1. 配置 .env（复制 .env.example 填写 TELEGRAM_* 与 HTTPS_PROXY）
-# 2. 注册夜班扫描任务（21:05-08:00 窗口 + WakeToRun + StartWhenAvailable）
+# 2. 注册 24/7 间歇唤醒扫描任务（每 30min :05/:35 + WakeToRun + StartWhenAvailable）
 powershell -ExecutionPolicy Bypass -File register_task.ps1
-# 3. 注册 21:00 唤醒保活 + 08:00 空闲睡眠移交
+# 3. 注册 21:00 唤醒保活（夜班连续跑） + 08:00 空闲睡眠移交
 powershell -ExecutionPolicy Bypass -File register_daynight.ps1
 
 # 管理
@@ -308,20 +305,19 @@ ASCII-only）→ `python -m ict_scanner scan --catchup-hours 1`。
 
 1. **允许唤醒计时器**：`powercfg /waketimers`；台式机接电默认允许，笔记本
    电池模式常默认禁用 → 电源选项里为当前计划启用"允许唤醒计时器"
-2. **代理软件**：睡眠唤醒进程不重启，代理在线即可；夜班是睡眠唤醒（非冷开机），
+2. **代理软件**：睡眠唤醒进程不重启，代理在线即可；睡眠唤醒（非冷开机），
    代理无需开机自启
 3. **全天保持睡眠/休眠，勿手动关机**：WakeToRun 只能唤醒睡眠/休眠，冷关机状态
    唤不醒（若需冷开机改为 BIOS RTC，另行设置）
 
-### CI 白班说明
+### CI 诊断说明（schedule 已退役）
 
 Hyperliquid 不按地区封锁——Actions 海外 runner **可直连**（无需代理）。
-schedule 已知风险（v1 实测高负载丢弃）由双保险 cron 对冲：主槽被丢弃时
-兜底槽 7 分钟后接管；两槽都被丢则该 30 分钟真空（接受）。CI 侧 state 存
-GitHub cache（7 天未访问清除——白班每 30 分钟访问，风险消除）。
-
-注意：手动 workflow_dispatch 真跑会与本机夜班重复推送（两侧 state 独立），
-诊断请优先勾 `dry_run=true`。
+schedule 两次实证不可用（v1 高负载丢弃 ~1 次/天；v2 双保险 cron 注册延迟
++ 丢弃依旧）后彻底删除，CI 侧 state 缓存随之闲置。诊断用途：
+Actions 页手动 **Run workflow**，默认勾 `dry_run=true`（只扫描打印，
+不推送不落盘，与本机 state 零冲突）；不勾的真跑仅用于 CI 独立部署场景
+（届时应先停用本机 `ICT-FVG-Scan`，否则两侧 state 独立必然重复推送）。
 
 ## TV 一致性验证流程（里程碑闸门）
 
@@ -412,6 +408,15 @@ UTC 30m 刻度对齐，**理论零差异**；本流程为人工最终确认。
   3. `ICT-Sleep` 退役（不再 08:00 睡眠移交）；`ICT-KeepAwake` 保留
      （夜间电力兜底）；睡眠错过槽位由 StartWhenAvailable + catchup 钳制兜底
   4. workflow 删 schedule，保留 workflow_dispatch 手动诊断兜底
+
+- **v6.3（2026-12-15）**：调度三连跳定稿——本机 24/7 间歇唤醒（v3）
+  1. 上午恢复昼夜分工 v2：CI 双保险白班（每 10 分钟 6 槽）+ 本机夜班
+  2. push 后 4 个槽位连续零触发（GitHub API 证实 workflow active、远端
+     HEAD 正确）→ 新 cron 注册延迟到 UTC 整点 + 高负载丢弃，密化无解，
+     schedule 两次实证不可用后彻底放弃
+  3. v3 定稿：本机 24/7 间歇唤醒唯一推送源（state 单一真相源，零重复）；
+     workflow 删 schedule（dispatch 默认 dry_run=true 安全诊断）；
+     dashboard 断档警示改全天生效（无窗口交接语义）
 
 ## 扩展点（本期不实现）
 

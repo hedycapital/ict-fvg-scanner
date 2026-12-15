@@ -1,59 +1,39 @@
-# ICT Liquidity scan - register scheduled task (night window only: 21:05 -> 08:00 next day, every 30 min at :05/:35)
-# Daily trigger at 21:05 + 30min repetition bounded by duration 10h55m (window ends 08:00 next day).
-# PS 5.1 workaround: -Daily has no usable -RepetitionInterval parameter -> build the
-# repetition on a throwaway -Once trigger and transplant its Repetition CIM object.
-# Self-healing: if re-registered DURING an active night window, the daily instance for
-# tonight is already consumed -> an extra one-shot trigger anchors the remaining slots.
-# The Once trigger expires naturally at window end; no cleanup needed.
-# Day-night handover: local owns 21:00-08:00 (KeepAwake wakes at 21:00, Sleep hands over
-# at 08:00), GitHub Actions dual-cron owns 08:05-20:42 (see .github/workflows/fvg-scan.yml).
+# ICT Liquidity scan - register scheduled task (24/7 intermittent wake: every 30 min at :05/:35).
+# 2026-12-15 (v3): GitHub schedule proven unusable twice - v1 measured ~1 success/day
+# (84 runs), v2 dual-cron pushed 4 consecutive slots with zero triggers (registration
+# delay to next UTC hour + load-shed). Day-shift push must be reliable -> local takes
+# 24/7 via WakeToRun intermittent wake: machine sleeps most of the day, wakes ~2min
+# per slot for scan+push, falls back asleep (Windows wake-timer idle timeout).
+#   - Single -Once trigger + 30min unlimited repetition (omit -RepetitionDuration);
+#   - StartBoundary aligned to next :05/:35 -> re-register is gap-free by design;
+#   - Sleep-missed slots -> StartWhenAvailable wakes & catch-up runs + scanner
+#     --catchup-hours 1 clamp guards backlog bombing (prefer-duplicate-over-miss).
+# Companions: register_daynight.ps1 registers ICT-KeepAwake (21:00 wake guard holds
+# the night shift awake; expires 08:10) + ICT-Sleep (08:00 idle handover to day
+# sleeping). fvg-scan.yml keeps workflow_dispatch only (manual dry-run diagnostics;
+# real CI runs would duplicate pushes - state caches are independent).
 # ASCII-only comments.
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $vbs = Join-Path $dir "run_scan_hidden.vbs"
 
 $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument ('"' + $vbs + '"')
 
-# 30min repetition, window 21:05 -> 08:00 next day (10h55m -> last fire 07:35)
-$rep = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
-    -RepetitionInterval (New-TimeSpan -Minutes 30) `
-    -RepetitionDuration (New-TimeSpan -Hours 10 -Minutes 55)
-$trigger = New-ScheduledTaskTrigger -Daily -At 21:05
-$trigger.Repetition = $rep.Repetition
-
-# ── tonight rescue: re-registering during the active window drops tonight's slots ──
-# Window spans midnight: "in-window" = evening (>=21:05, end next 07:55) OR
-# early morning (<07:55, end same-day 07:55). Daytime re-register adds NO rescue
-# (CI owns the day; a stray local trigger would double-scan and duplicate pushes).
+# next :05/:35 slot (30m close :00/:30 + 5min buffer) = repetition anchor
 $now = Get-Date
-$morningEnd = $now.Date.AddHours(7).AddMinutes(55)
-if ($now -lt $morningEnd) {
-    $inWindow = $true
-    $windowEnd = $morningEnd
-} else {
-    $inWindow = ($now.Date.AddHours(21).AddMinutes(5) -le $now)
-    $windowEnd = $now.Date.AddDays(1).AddHours(7).AddMinutes(55)
-}
-# next :05/:35 slot (30m close :00/:30 + 5min buffer)
-$next = $now.Date.AddHours($now.Hour)
-if ($now.Minute -lt 5) { $next = $next.AddMinutes(5) }
-elseif ($now.Minute -lt 35) { $next = $next.AddMinutes(35) }
-else { $next = $next.AddHours(1).AddMinutes(5) }
+$start = $now.Date.AddHours($now.Hour)
+if ($now.Minute -lt 5) { $start = $start.AddMinutes(5) }
+elseif ($now.Minute -lt 35) { $start = $start.AddMinutes(35) }
+else { $start = $start.AddHours(1).AddMinutes(5) }
 
-if ($inWindow -and ($next -lt $windowEnd)) {
-    $rescue = New-ScheduledTaskTrigger -Once -At $next `
-        -RepetitionInterval (New-TimeSpan -Minutes 30) `
-        -RepetitionDuration (New-TimeSpan -Start $next -End $windowEnd)
-    $triggers = @($trigger, $rescue)
-    Write-Output ("Tonight rescue trigger added: " + $next.ToString("HH:mm") + " -> 07:55")
-} else {
-    $triggers = @($trigger)
-}
+# 30min unlimited repetition (no -RepetitionDuration = indefinite; PS 5.1 compatible)
+$trigger = New-ScheduledTaskTrigger -Once -At $start `
+    -RepetitionInterval (New-TimeSpan -Minutes 30)
 
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
     -WakeToRun `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 8) `
     -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName "ICT-FVG-Scan" `
-    -Action $action -Trigger $triggers -Settings $settings `
-    -Description "ICT liquidity radar night shift (21:05-08:00 daily, FVG + sweep, Telegram push; wakes system via keep-awake task)" -Force | Out-Null
-Write-Output ("Task registered. Night window 21:05-08:00 daily. " + (Get-ScheduledTaskInfo -TaskName "ICT-FVG-Scan").NextRunTime.ToString("yyyy-MM-dd HH:mm:ss"))
+    -Action $action -Trigger $trigger -Settings $settings `
+    -Description "ICT liquidity radar 24/7 intermittent wake (every 30 min at :05/:35, FVG + sweep, Telegram push; catch-up clamp guards sleep gaps)" -Force | Out-Null
+Write-Output ("Task registered. 24/7 intermittent wake, every 30 min from " + $start.ToString("yyyy-MM-dd HH:mm") + ". NextRun: " + (Get-ScheduledTaskInfo -TaskName "ICT-FVG-Scan").NextRunTime.ToString("yyyy-MM-dd HH:mm:ss"))
