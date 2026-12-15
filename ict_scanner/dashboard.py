@@ -344,6 +344,9 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10p
 .cbar{width:110px;height:5px;background:var(--card2);border-radius:3px;overflow:hidden}
 .cbar i{display:block;height:100%;background:var(--hl);width:0%}
 #cd{font-size:12px;color:var(--dim);min-width:52px;text-align:right}
+.alert{display:none;background:rgba(229,83,75,.14);border:1px solid rgba(229,83,75,.4);
+  color:var(--a);border-radius:8px;padding:6px 12px;margin-bottom:10px;font-size:13px;font-weight:600}
+.hint{display:none;color:var(--dim);font-size:12px;margin:-4px 0 10px}
 
 /* ── 筛选栏 ── */
 .fl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
@@ -428,6 +431,8 @@ a{color:var(--hl);text-decoration:none}a:hover{text-decoration:underline}
   </div>
 </header>
 <div class="fl" id="fl"></div>
+<div id="alert" class="alert"></div>
+<div id="hint" class="hint">CI 白班接管中（08:05–21:05）· 本机夜班 21:05 起跑，此处展示最近一轮本地快照</div>
 <main id="app"></main>
 <div id="modal" class="modal hidden"><div class="mb" id="mb"></div></div>
 <script>
@@ -648,6 +653,10 @@ document.getElementById("modal").addEventListener("click", e => {
 });
 
 /* ── 倒计时 + 进度条（扫描周期 30min；next_scan 过期则顺延一轮防负值）── */
+/* 本机责任窗口 21:05 → 次日 08:05（与 register_task.ps1 夜班窗口同步；其余时段 CI 白班）*/
+const LOCAL_FROM = 21*60+5, LOCAL_TO = 8*60+5;
+const inLocalWindow = d => { const m = d.getHours()*60+d.getMinutes();
+  return m >= LOCAL_FROM || m < LOCAL_TO; };
 const SCAN_MS = 30*60*1000;
 function target(){
   const [h,m] = DATA.next_scan.split(":").map(Number);
@@ -657,6 +666,26 @@ function target(){
 }
 const TARGET = target();
 function tick(){
+  /* 断档监测：本文件仅在扫描成功后覆盖写 → generated 即最近成功扫描时间。
+     本机责任窗口内 >40min 未更新（30min 周期 + 10min 容忍）→ 红色警示；
+     白班窗口 CI 接管、本文件自然停更 → 中性提示，不误报。 */
+  const ageMin = Math.floor((Date.now() -
+    new Date(DATA.generated.replace(" ","T")).getTime()) / 60000);
+  const alertEl = document.getElementById("alert");
+  const hintEl = document.getElementById("hint");
+  if(inLocalWindow(new Date())){
+    hintEl.style.display = "none";
+    alertEl.style.display = ageMin >= 40 ? "block" : "none";
+    if(ageMin >= 40) alertEl.textContent =
+      `⚠ 本机已 ${ageMin} 分钟未成功扫描（上次 ${DATA.generated.slice(11,16)}` +
+      `）— 疑似数据源/代理/计划任务故障，TG 推送同断`;
+  } else {
+    alertEl.style.display = "none";
+    hintEl.style.display = "block";
+    document.getElementById("cd").textContent = "CI 白班";   // 白班倒计时归 CI，本机不误导
+    document.getElementById("pbar").style.width = "100%";
+    return;
+  }
   const ms = TARGET.getTime() - Date.now();
   if(ms <= 0){ document.getElementById("cd").textContent = "扫描中…";
     document.getElementById("pbar").style.width = "100%"; return; }

@@ -1,31 +1,36 @@
 # ICT day-night tasks - register (run once, together with register_task.ps1).
-# 2026-12-14: LOCAL TAKES OVER 24/7 (GitHub schedule dropped most triggers, see
-# register_task.ps1). ICT-Sleep is RETIRED - no more 08:00 sleep handover to CI;
-# daytime coverage comes from ICT-FVG-Scan running 24/7. Machine may still sleep
-# per Windows power plan when idle; StartWhenAvailable + catch-up clamp make up
-# missed slots (prefer-duplicate-over-miss).
-#   ICT-KeepAwake : 20:00 daily, WakeToRun -> wakes the system, holds it awake
-#                   ~12h (night-shift power guard, unchanged).
+# 2026-12-15: day-night split restored - local owns 21:00-08:00 (night shift),
+# GitHub Actions dual-cron owns 08:05-20:42 (day shift, see fvg-scan.yml).
+#   ICT-KeepAwake : 21:00 daily, WakeToRun -> wakes the system, holds it awake
+#                   ~11h10m until the 08:00 sleep handover (auto-expire fallback).
+#   ICT-Sleep     : 08:00 daily, if user idle >= 10 min -> stop keep-awake and
+#                   sleep (day handover to CI). Skips if user is active.
 # NOTE: no StartWhenAvailable here on purpose - a missed sleep/wake must never
 # re-fire unexpectedly. ASCII-only comments.
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $keepawake = Join-Path $dir "keepawake.ps1"
+$sleep = Join-Path $dir "sleep.ps1"
 
-# ── ICT-KeepAwake: 20:00, wake system, hold awake 12h10m ────────────────────
+# ── ICT-KeepAwake: 21:00, wake system, hold awake 11h10m ────────────────────
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
     -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $keepawake + '"')
-$trigger = New-ScheduledTaskTrigger -Daily -At 20:00
+$trigger = New-ScheduledTaskTrigger -Daily -At 21:00
 $settings = New-ScheduledTaskSettingsSet -WakeToRun `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 12 -Minutes 15) `
+    -ExecutionTimeLimit (New-TimeSpan -Hours 11 -Minutes 15) `
     -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName "ICT-KeepAwake" `
     -Action $action -Trigger $trigger -Settings $settings `
-    -Description "ICT night-shift power guard: wake system at 20:00, hold awake 12h10m" -Force | Out-Null
+    -Description "ICT night-shift power guard: wake system at 21:00, hold awake 11h10m" -Force | Out-Null
 
-# ── ICT-Sleep retired: unregister if still present ──────────────────────────
-if (Get-ScheduledTask -TaskName "ICT-Sleep" -ErrorAction SilentlyContinue) {
-    Unregister-ScheduledTask -TaskName "ICT-Sleep" -Confirm:$false
-    Write-Output "ICT-Sleep retired (24/7 local coverage; no 08:00 sleep handover)."
-}
+# ── ICT-Sleep: 08:00, idle-guard sleep -> hand over to CI day shift ─────────
+$action2 = New-ScheduledTaskAction -Execute "powershell.exe" `
+    -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $sleep + '"')
+$trigger2 = New-ScheduledTaskTrigger -Daily -At 08:00
+$settings2 = New-ScheduledTaskSettingsSet `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 15) `
+    -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "ICT-Sleep" `
+    -Action $action2 -Trigger $trigger2 -Settings $settings2 `
+    -Description "ICT day handover: idle >=10min -> sleep (CI takes over the day shift)" -Force | Out-Null
 
-Write-Output "Registered: ICT-KeepAwake (20:00 wake guard). ICT-Sleep retired."
+Write-Output "Registered: ICT-KeepAwake (21:00 wake guard, 11h10m) + ICT-Sleep (08:00 idle handover)."

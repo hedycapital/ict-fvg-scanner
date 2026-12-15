@@ -216,6 +216,22 @@ class TestDashboard(unittest.TestCase):
             xau = next(e for e in data["entries"] if e["symbol"] == "bn:XAU")
             self.assertIsNone(xau["rounds"]["1h"]["pushed"])
 
+    # T-D12 断档警示：alert/hint 元素 + 本机责任窗口常量 + generated 新鲜度逻辑
+    # （夜班窗口 >40min → 红色警示；白班窗口 → 中性提示不误报——纯 JS 运行时行为，
+    # 模板断言防元素/引用缺失回归，同 T-D8 教训）
+    def test_t_d12_staleness_alert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "dashboard.html")
+            render_dashboard([_sweep("xyz:GOLD")], ScanState(),
+                             _config(Path(tmp)), [], path)
+            html = path.read_text(encoding="utf-8")
+            for frag in ('id="alert"', 'id="hint"', "LOCAL_FROM", "inLocalWindow",
+                         "分钟未成功扫描", "CI 白班接管中"):
+                self.assertIn(frag, html)
+            ids_needed = set(re.findall(r'getElementById\("(\w+)"\)', html))
+            ids_have = set(re.findall(r'id="(\w+)"', html))
+            self.assertFalse(ids_needed - ids_have, f"缺失元素 id: {ids_needed - ids_have}")
+
 
 if __name__ == "__main__":
     unittest.main()

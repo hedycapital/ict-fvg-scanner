@@ -243,40 +243,50 @@ python -m unittest discover tests -v
 - 全量标的（含本轮未刷新的 state 静态快照，标"·本轮未刷新"；含已掉出宇宙的残留标的）
 - 全部事件（含 B 级/逆日线/已远离/冷却等被 TG 滤除的），每条标注未推送主因 `[B级·52分]` / `[逆日线]` / `[冷却中]` / `[已推送]`
 - 评分与 TG 同源（`ranking.score_event`）——仪表盘分数即推送门槛分数，可互证
-- 板块分区（与共振评分同一 SECTOR_MAP）+ 板块/级别/类型筛选 + 只看 S/A 级开关
-- 头部统计：universe（HL/BN 分布）、事件数、S·A 级数、下轮扫描时点（:05/:35 推算）
+- v2 监控矩阵：三行降噪卡片（来源徽章 BN 琥珀 / HL 青紫、S/A 左色条）、板块
+  手风琴（有信号默认展开）、筛选 chips + 搜索、排序（默认/成交额/信号优先/来源）、
+  点击卡片弹详情（全事件表/上次触发/复制代号）
+- **断档警示**：本机责任窗口（21:05–08:05）内 >40min 未成功扫描 → 顶栏红色
+  警示（上次成功时点 + 分钟数）；白班窗口显示 CI 接管中性提示（不误报）
+- 防闪烁：localStorage 上轮快照 diff → 变化卡片 1.2s 边框过渡 + "本轮变动 N 项"
+- 头部统计：universe（HL/BN 分布）、触发/S·A 标的数、下轮扫描倒计时 + 进度条、
+  暂停/立即刷新控制
 
-## 生产部署：本地 24/7 全天接管（2026-12-14 起 ✅）
+## 生产部署：昼夜分工 v2——本机夜班 + CI 双保险白班（2026-12-15 起 ✅）
 
-> **调度沿革**：昼夜分工（CI 白班 + 本地夜班，2026-12-04~12-14）实测失败——
-> GitHub schedule 每天仅 ~1 次成功触发（其余被高负载丢弃/延迟，84 个 runs
-> 可查），"CI 白班"从未真正覆盖，白天长期扫描真空。故本地 24/7 接管，
-> CI 退役为手动诊断兜底。
+> **调度沿革**：昼夜分工 v1（CI 白班 + 本地夜班，2026-12-04~12-14）实测失败——
+> GitHub schedule 每天仅 ~1 次成功触发（84 runs 可查），白班长期扫描真空 →
+> 12-14 改本地 24/7 接管。12-15 起恢复分工（v2）：白班改**双保险 cron**
+> （主槽 :05/:35 + 兜底槽 :12/:42，任一成功即推送），夜间仍由本机负责，
+> 白天本机自动睡眠省电。
 
-适用：监控机全天在线（夜间由 `ICT-KeepAwake` 保活）；HL API 与 Telegram 均可经代理直连。
-
-### 任务表
-
-| 北京时间 | 任务 | 机制 |
+| 北京时间 | 责任方 | 机制 |
 |---|---|---|
-| 每 30 分钟（:05/:35） | `ICT-FVG-Scan` | 单 Once 触发器 + 30min 无限重复，全天 24/7 扫描 |
-| 20:00 | `ICT-KeepAwake` | WakeToRun 唤醒 + `SetThreadExecutionState` 保活 ~12h（夜间电力兜底） |
-| ~~08:00~~ | ~~ICT-Sleep~~ | **已退役**（不再 08:00 睡眠移交 CI；`register_daynight.ps1` 重跑时自动注销残留任务） |
+| 08:05–20:42 | GitHub Actions | 双保险 schedule：`5,35 0-12`（主）+ `12,42 0-12`（兜底，UTC cron） |
+| 21:05–次日 07:35 | 本机 `ICT-FVG-Scan` | Daily 21:05 + 30min repetition（窗口至次日 08:00）+ 窗口内重注册救援 Once |
+| 21:00 | `ICT-KeepAwake` | WakeToRun 唤醒 + `SetThreadExecutionState` 保活 11h10m（至 08:10 兜底过期） |
+| 08:00 | `ICT-Sleep` | 用户闲置 ≥10min → 停保活 + 睡眠（移交 CI；用户活跃则跳过） |
 
-睡眠容错：机器按 Windows 电源计划闲置睡眠会错过槽位 → `StartWhenAvailable`
-唤醒补跑 + `--catchup-hours 1` 钳制防积压轰炸（宁重勿漏）。
+- **双保险重复触发无害**：热启动 probe 无新 K 线 → 空轮不推送；同周期冷却窗
+  （interval×2）内已推事件标"冷却中"。兜底槽仅在主槽被 GitHub 丢弃时承担推送。
+- **交接缝隙**（20:35→21:05 / 07:35→08:05）按"宁重勿漏"权衡：边界事件可能重推一次
+  （两侧 state 独立，`--catchup-hours 1` 钳制把重复窗口压到 ≤1h）。
+- **断档自愈**：夜班窗口内重注册会吞掉当晚剩余轮次 → `register_task.ps1`
+  自动追加 Once 救援触发器锚定剩余 :05/:35 槽，窗口结束自然过期。
+- **dashboard 断档警示**：`dashboard.html` 仅在扫描成功后覆盖写 →
+  `generated` 即最近成功扫描时间；本机责任窗口（21:05–08:05）内 >40min
+  未更新 → 顶栏红色警示；白班窗口显示中性提示（CI 接管，不误报）。
 
 ### 游标衔接（--catchup-hours 1）
 
 停机重启（睡眠唤醒/断电重开）后游标落后超过 1h 时，只从 1h 前扫起，
-跳过停机期积压（睡眠期间本就无行情处理需求）。正常运行 30 分钟间隔 < 1h，
-钳制永不生效，零影响。
+跳过停机期积压。正常运行 30 分钟间隔 < 1h，钳制永不生效，零影响。
 
 ```powershell
 # 1. 配置 .env（复制 .env.example 填写 TELEGRAM_* 与 HTTPS_PROXY）
-# 2. 注册全天扫描任务（24/7 每 30 分钟，WakeToRun + StartWhenAvailable）
+# 2. 注册夜班扫描任务（21:05-08:00 窗口 + WakeToRun + StartWhenAvailable）
 powershell -ExecutionPolicy Bypass -File register_task.ps1
-# 3. 注册保活任务 + 自动注销残留的 ICT-Sleep
+# 3. 注册 21:00 唤醒保活 + 08:00 空闲睡眠移交
 powershell -ExecutionPolicy Bypass -File register_daynight.ps1
 
 # 管理
@@ -285,11 +295,12 @@ Enable-ScheduledTask ICT-FVG-Scan        # 启用
 Disable-ScheduledTask ICT-FVG-Scan       # 暂停（如重新比对期间）
 Start-ScheduledTask ICT-FVG-Scan         # 手动触发
 Unregister-ScheduledTask ICT-KeepAwake -Confirm:$false   # 卸载保活任务
+Unregister-ScheduledTask ICT-Sleep -Confirm:$false       # 卸载睡眠任务
 Unregister-ScheduledTask ICT-FVG-Scan -Confirm:$false    # 卸载扫描任务
 ```
 
 组成：`register_task.ps1` + `register_daynight.ps1`（注册）→
-`keepawake.ps1`（20:00 唤醒保活）→
+`keepawake.ps1`（21:00 唤醒保活）/ `sleep.ps1`（08:00 空闲移交）→
 `run_scan_hidden.vbs`（无窗口包装）→ `run_scan.bat`（UTF-8 注意：bat 必须
 ASCII-only）→ `python -m ict_scanner scan --catchup-hours 1`。
 
@@ -297,18 +308,20 @@ ASCII-only）→ `python -m ict_scanner scan --catchup-hours 1`。
 
 1. **允许唤醒计时器**：`powercfg /waketimers`；台式机接电默认允许，笔记本
    电池模式常默认禁用 → 电源选项里为当前计划启用"允许唤醒计时器"
-2. **代理软件**：睡眠唤醒进程不重启，代理在线即可；若夜间班改为 BIOS 冷开机
-   才需要代理软件开机自启
+2. **代理软件**：睡眠唤醒进程不重启，代理在线即可；夜班是睡眠唤醒（非冷开机），
+   代理无需开机自启
+3. **全天保持睡眠/休眠，勿手动关机**：WakeToRun 只能唤醒睡眠/休眠，冷关机状态
+   唤不醒（若需冷开机改为 BIOS RTC，另行设置）
 
-### 手动兜底：GitHub Actions workflow_dispatch
+### CI 白班说明
 
-Hyperliquid 不按地区封锁——Actions 海外 runner **可直连**。
-`.github/workflows/fvg-scan.yml` 已无 schedule；本地故障时可在 Actions 页
-手动 **Run workflow**（可勾 `dry_run`）触发诊断。CI 侧 state cache 与本地
-相互独立；cache 7 天未访问会被 GitHub 清除（手动跑一轮即恢复）。
+Hyperliquid 不按地区封锁——Actions 海外 runner **可直连**（无需代理）。
+schedule 已知风险（v1 实测高负载丢弃）由双保险 cron 对冲：主槽被丢弃时
+兜底槽 7 分钟后接管；两槽都被丢则该 30 分钟真空（接受）。CI 侧 state 存
+GitHub cache（7 天未访问清除——白班每 30 分钟访问，风险消除）。
 
-注意：手动 dispatch 真跑会与本地任务重复推送（两侧 state 独立，冷却游标
-不共享），诊断请优先勾 `dry_run=true`。
+注意：手动 workflow_dispatch 真跑会与本机夜班重复推送（两侧 state 独立），
+诊断请优先勾 `dry_run=true`。
 
 ## TV 一致性验证流程（里程碑闸门）
 
